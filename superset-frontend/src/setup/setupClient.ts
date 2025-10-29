@@ -63,9 +63,11 @@ export default function setupClient(customConfig: Partial<ClientConfig> = {}) {
     config.baseURL = serverRoot;
   }
 
-  SupersetClient.configure(config)
-    .init()
-    .catch(error => {
-      logging.warn('Error initializing SupersetClient', error);
-    });
+  // Configure SupersetClient synchronously first
+  SupersetClient.configure(config);
+
+  // Then initialize it
+  SupersetClient.init().catch(error => {
+    logging.warn('Error initializing SupersetClient', error);
+  });
 }

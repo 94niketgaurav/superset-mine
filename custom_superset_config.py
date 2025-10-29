@@ -272,10 +272,11 @@ def bootstrap_overrides(bootstrap_data):
     bootstrap_data["conf"]["SERVER_ROOT"] = "/insights"
     bootstrap_data["conf"]["API_BASE_URL"] = "/insights/api/v1/"
     
-    # Critical: Add SupersetClient configuration
+    # Critical: Add SupersetClient configuration with proper baseURL
     bootstrap_data["conf"]["SUPERSET_CLIENT_CONFIG"] = {
         "protocol": "http:",
-        "host": "localhost:8088"
+        "host": "localhost:8088",
+        "baseURL": "/insights"
     }
     
     return bootstrap_data
@@ -303,6 +304,18 @@ PERMANENT_SESSION_LIFETIME = 1800  # 30 minutes
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SECURE = False  # Set to True in production with HTTPS
 SESSION_COOKIE_SAMESITE = 'Lax'
+SESSION_COOKIE_PATH = '/insights'  # Ensure cookies are scoped to URL prefix
+
+# Fix Flask-Login user loader to handle None users gracefully
+def user_loader_callback(user_id):
+    """Custom user loader that handles None users gracefully"""
+    try:
+        from superset import db
+        from superset.models import core
+        user = db.session.query(core.User).get(user_id)
+        return user if user and user.is_active else None
+    except Exception:
+        return None
 
 # Flask-AppBuilder URL prefix handling - ensure proper redirect behavior
 # CRITICAL: Configure Flask-AppBuilder for SPA mode
