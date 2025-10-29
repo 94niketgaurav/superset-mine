@@ -53,21 +53,28 @@ export default function setupClient(customConfig: Partial<ClientConfig> = {}) {
     ...customConfig,
   };
 
-  // If we have a URL prefix, ensure the client is aware of it
+  // Set baseUrl based on APPLICATION_ROOT (URL prefix for the app)
+  // APPLICATION_ROOT is the path prefix where the entire app is mounted
   if (applicationRoot && applicationRoot !== '/') {
-    config.baseURL = applicationRoot;
+    config.baseUrl = applicationRoot;
   }
 
-  // Use server root for API base URL if available
-  if (serverRoot && serverRoot !== '/') {
-    config.baseURL = serverRoot;
+  // SERVER_ROOT is typically used for different purposes (e.g., external API base)
+  // Only override if explicitly different from APPLICATION_ROOT and no APPLICATION_ROOT is set
+  if (!config.baseUrl && serverRoot && serverRoot !== '/') {
+    config.baseUrl = serverRoot;
   }
 
   // Configure SupersetClient synchronously first
   SupersetClient.configure(config);
 
-  // Then initialize it
-  SupersetClient.init().catch(error => {
+  // Initialize synchronously to ensure it's ready before other code runs
+  try {
+    SupersetClient.init();
+    
+    // Log successful configuration for debugging
+    logging.debug('SupersetClient initialized with baseUrl:', config.baseUrl);
+  } catch (error) {
     logging.warn('Error initializing SupersetClient', error);
-  });
+  }
 }

@@ -25,7 +25,6 @@ import {
   makeApi,
   supersetTheme,
   initFeatureFlags,
-  SupersetClient,
 } from '@superset-ui/core';
 import { merge } from 'lodash';
 import setupClient from './setup/setupClient';
@@ -53,35 +52,8 @@ if (typeof window !== 'undefined') {
 // Configure feature flags
 initFeatureFlags(bootstrapData.common.feature_flags);
 
-// CRITICAL: Configure SupersetClient with URL prefix BEFORE any other module uses it
-const applicationRoot = bootstrapData.common.conf.APPLICATION_ROOT || '';
-const serverRoot = bootstrapData.common.conf.SERVER_ROOT || '';
-
-// Determine the correct baseURL for API calls
-const baseURL = serverRoot !== '/' ? serverRoot : (applicationRoot !== '/' ? applicationRoot : '');
-
-console.log('Configuring SupersetClient with baseURL:', baseURL);
-
-// Configure SupersetClient immediately with proper URL prefix
-SupersetClient.configure({
-  protocol: ['http:', 'https:'].includes(window?.location?.protocol)
-    ? (window?.location?.protocol as 'http:' | 'https:')
-    : 'http:',
-  host: window.location?.host || '',
-  baseURL: baseURL,
-  // Ensure CSRF token is available
-  csrfToken: (document.querySelector('#csrf_token') as HTMLInputElement)?.value,
-});
-
-// Initialize SupersetClient to make it ready for use
-SupersetClient.init().catch(error => {
-  console.warn('Error initializing SupersetClient:', error);
-});
-
-// Do NOT call setupClient() here to avoid duplicate configuration
-
-// NOTE: URL prefix handling should be done by Flask's APPLICATION_ROOT configuration
-// and SupersetClient setup, not by frontend HTTP interceptors
+// Setup SupersetClient - this handles URL prefix configuration automatically
+setupClient();
 
 setupColors(
   bootstrapData.common.extra_categorical_color_schemes,
