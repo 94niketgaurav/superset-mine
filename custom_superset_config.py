@@ -57,6 +57,7 @@ os.environ.update({
 APPLICATION_ROOT = "/insights"
 STATIC_ASSETS_PREFIX = "/insights"
 WTF_CSRF_TIME_LIMIT = None
+ENABLE_PROXY_FIX= True
 
 # CRITICAL: Set static URL path - Flask will automatically prepend APPLICATION_ROOT
 STATIC_URL_PATH = "/static"
@@ -256,6 +257,9 @@ GLOBAL_ASYNC_QUERIES_JWT_SECRET = SECRET_KEY
 # Frontend configuration - ensure the frontend knows about URL prefix
 def bootstrap_overrides(bootstrap_data):
     """Add URL prefix information to bootstrap data"""
+    import os
+    from flask import request
+    
     # Critical: Set the APPLICATION_ROOT so frontend knows to use /insights prefix
     bootstrap_data["conf"]["APPLICATION_ROOT"] = "/insights"
     
@@ -272,12 +276,37 @@ def bootstrap_overrides(bootstrap_data):
     bootstrap_data["conf"]["SERVER_ROOT"] = "/insights"
     bootstrap_data["conf"]["API_BASE_URL"] = "/insights/api/v1/"
     
-    # Critical: Add SupersetClient configuration with proper baseURL
+    # CRITICAL: Dynamic host detection for production compatibility
+    try:
+        # Get the current request host if available
+        if request:
+            current_host = request.host
+            protocol = "https" if request.is_secure else "http"
+        else:
+            # Fallback for local development
+            current_host = "localhost:8088"
+            protocol = "http"
+    except:
+        # Safe fallback when no request context
+        current_host = "localhost:8088"
+        protocol = "http"
+    
+    # Critical: Add SupersetClient configuration with dynamic host
     bootstrap_data["conf"]["SUPERSET_CLIENT_CONFIG"] = {
-        "protocol": "http:",
-        "host": "localhost:8088",
+        "protocol": f"{protocol}:",
+        "host": current_host,
         "baseURL": "/insights"
     }
+    
+    # Additional fixes for dashboard loading - ensure feature flags are properly set
+    if "common" in bootstrap_data:
+        # Copy feature flags from common to conf for frontend access
+        feature_flags = bootstrap_data["common"].get("feature_flags", {})
+        bootstrap_data["conf"]["FEATURE_FLAGS"] = feature_flags.copy()
+        
+        # Ensure critical SPA mode flags are enabled
+        bootstrap_data["conf"]["FEATURE_FLAGS"]["SPA_MODE"] = True
+        bootstrap_data["conf"]["FEATURE_FLAGS"]["ENABLE_REACT_CRUD_VIEWS"] = True
     
     return bootstrap_data
 
