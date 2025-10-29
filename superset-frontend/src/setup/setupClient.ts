@@ -41,10 +41,35 @@ function getDefaultConfiguration(): ClientConfig {
 }
 
 export default function setupClient(customConfig: Partial<ClientConfig> = {}) {
-  SupersetClient.configure({
-    ...getDefaultConfiguration(),
+  const defaultConfig = getDefaultConfiguration();
+  
+  // Get APPLICATION_ROOT from bootstrap data to support URL prefixes like /insights
+  let applicationRoot = bootstrapData.common.conf.APPLICATION_ROOT || '';
+  
+  // Fallback: If we're running under /insights but APPLICATION_ROOT isn't set, detect it
+  if (!applicationRoot && window.location.pathname.startsWith('/insights')) {
+    applicationRoot = '/insights';
+  }
+  
+  // Create config with URL prefix support
+  const configWithPrefix = {
+    ...defaultConfig,
     ...customConfig,
-  })
+  };
+  
+  // Patch SupersetClient to handle URL prefix
+  const originalRequest = SupersetClient.request;
+  SupersetClient.request = function(requestConfig: any) {
+    if (applicationRoot && requestConfig.url && !requestConfig.url.startsWith('http')) {
+      // Prepend application root to relative URLs
+      if (!requestConfig.url.startsWith(applicationRoot)) {
+        requestConfig.url = applicationRoot + requestConfig.url;
+      }
+    }
+    return originalRequest.call(this, requestConfig);
+  };
+
+  SupersetClient.configure(configWithPrefix)
     .init()
     .catch(error => {
       logging.warn('Error initializing SupersetClient', error);
