@@ -145,4 +145,6 @@ application = DispatcherMiddleware(redirected_simple_app, {'/insights': app})
 
 if __name__ == '__main__':
     from werkzeug.serving import run_simple
-    run_simple('0.0.0.0', 8088, application, use_reloader=True, use_debugger=True)
+    print("🚀 Starting Superset server at http://localhost:8088/insights/")
+    print("Press Ctrl+C to stop")
+    run_simple('0.0.0.0', 8088, application, use_reloader=False, use_debugger=False)

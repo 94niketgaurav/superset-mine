@@ -272,6 +272,12 @@ def bootstrap_overrides(bootstrap_data):
     bootstrap_data["conf"]["SERVER_ROOT"] = "/insights"
     bootstrap_data["conf"]["API_BASE_URL"] = "/insights/api/v1/"
     
+    # Critical: Add SupersetClient configuration
+    bootstrap_data["conf"]["SUPERSET_CLIENT_CONFIG"] = {
+        "protocol": "http:",
+        "host": "localhost:8088"
+    }
+    
     return bootstrap_data
 
 COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
@@ -291,6 +297,12 @@ AUTH_USER_REGISTRATION_ROLE = "Public"
 # CSRF settings
 WTF_CSRF_ENABLED = True
 WTF_CSRF_SSL_STRICT = False
+
+# Session configuration to prevent stale user loading issues
+PERMANENT_SESSION_LIFETIME = 1800  # 30 minutes
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SECURE = False  # Set to True in production with HTTPS
+SESSION_COOKIE_SAMESITE = 'Lax'
 
 # Flask-AppBuilder URL prefix handling - ensure proper redirect behavior
 # CRITICAL: Configure Flask-AppBuilder for SPA mode

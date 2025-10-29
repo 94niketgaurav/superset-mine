@@ -42,34 +42,28 @@ function getDefaultConfiguration(): ClientConfig {
 
 export default function setupClient(customConfig: Partial<ClientConfig> = {}) {
   const defaultConfig = getDefaultConfiguration();
-  
-  // Get APPLICATION_ROOT from bootstrap data to support URL prefixes like /insights
-  let applicationRoot = bootstrapData.common.conf.APPLICATION_ROOT || '';
-  
-  // Fallback: If we're running under /insights but APPLICATION_ROOT isn't set, detect it
-  if (!applicationRoot && window.location.pathname.startsWith('/insights')) {
-    applicationRoot = '/insights';
-  }
-  
-  // Create config with URL prefix support
-  const configWithPrefix = {
+
+  // Get URL prefix configuration from bootstrap data
+  const applicationRoot = bootstrapData.common.conf.APPLICATION_ROOT;
+  const serverRoot = bootstrapData.common.conf.SERVER_ROOT;
+
+  // Use configuration with URL prefix support
+  const config = {
     ...defaultConfig,
     ...customConfig,
   };
-  
-  // Patch SupersetClient to handle URL prefix
-  const originalRequest = SupersetClient.request;
-  SupersetClient.request = function(requestConfig: any) {
-    if (applicationRoot && requestConfig.url && !requestConfig.url.startsWith('http')) {
-      // Prepend application root to relative URLs
-      if (!requestConfig.url.startsWith(applicationRoot)) {
-        requestConfig.url = applicationRoot + requestConfig.url;
-      }
-    }
-    return originalRequest.call(this, requestConfig);
-  };
 
-  SupersetClient.configure(configWithPrefix)
+  // If we have a URL prefix, ensure the client is aware of it
+  if (applicationRoot && applicationRoot !== '/') {
+    config.baseURL = applicationRoot;
+  }
+
+  // Use server root for API base URL if available
+  if (serverRoot && serverRoot !== '/') {
+    config.baseURL = serverRoot;
+  }
+
+  SupersetClient.configure(config)
     .init()
     .catch(error => {
       logging.warn('Error initializing SupersetClient', error);
