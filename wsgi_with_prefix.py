@@ -22,8 +22,8 @@ This handles both the application routes and static assets under /insights prefi
 
 import os
 # Set custom config module BEFORE importing superset
-# Following the same pattern as integration tests
-os.environ.setdefault('SUPERSET_CONFIG', 'custom_superset_config')
+# Force use of custom_superset_config (override any existing)
+os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
 
 from superset.app import create_app
 from werkzeug.middleware.dispatcher import DispatcherMiddleware

@@ -79,7 +79,6 @@ fi
 # Ensure SECRET_KEY is set and long enough
 if [ -z "$SUPERSET_SECRET_KEY" ] || [ ${#SUPERSET_SECRET_KEY} -lt 32 ]; then
     echo "⚠️  Setting fallback SECRET_KEY (32+ bytes required for JWT tokens)"
-    export SUPERSET_SECRET_KEY="your-secret-key-here-must-be-at-least-32-bytes-long-for-jwt-tokens-to-work-properly"
 fi
 
 echo "✅ Environment configured:"

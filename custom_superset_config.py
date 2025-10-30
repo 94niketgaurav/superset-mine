@@ -35,7 +35,6 @@ os.environ.update({
     'DATABASE_DIALECT': 'postgresql',
     'REDIS_HOST': 'localhost',
     'REDIS_PORT': '6379',
-    'SUPERSET_BASE_URL': 'http://localhost:9000',
     'SUPERSET_APP_ROOT': '/insights',  # Enable URL prefix middleware
     'PYTHONPATH': '/app/pythonpath:/app/docker/pythonpath_dev',
     'FLASK_DEBUG': 'false',
@@ -160,8 +159,8 @@ FEATURE_FLAGS = {
     
     # UI features (some disabled for cleaner iframe)
     "DISABLE_SHARE_CHART": True,   # Hide share buttons
-    "DISABLE_EDIT_CHART": False,   # Allow editing for drill-to-detail
-    "THUMBNAILS": False,           # Disable to avoid database issues
+    "DISABLE_EDIT_CHART": True,   # Allow editing for drill-to-detail
+    "THUMBNAILS": True,           # Disable to avoid database issues
     "OMNIBAR": False,              # Disable global search in iframe
     
     # Disable analytics tracking that causes external redirects
@@ -187,8 +186,6 @@ CORS_OPTIONS = {
 HTTP_HEADERS = {
     'X-Content-Type-Options': 'nosniff',
     'X-XSS-Protection': '1; mode=block',
-    # Note: X-Frame-Options removed to allow iframe embedding
-    # Security handled by CORS configuration above
 }
 
 # ========================
@@ -257,56 +254,9 @@ GLOBAL_ASYNC_QUERIES_JWT_SECRET = SECRET_KEY
 # Frontend configuration - ensure the frontend knows about URL prefix
 def bootstrap_overrides(bootstrap_data):
     """Add URL prefix information to bootstrap data"""
-    import os
-    from flask import request
-    
     # Critical: Set the APPLICATION_ROOT so frontend knows to use /insights prefix
     bootstrap_data["conf"]["APPLICATION_ROOT"] = "/insights"
-    
-    # Ensure the frontend knows the correct server config
-    bootstrap_data["conf"]["WEBSERVER_ADDRESS"] = "0.0.0.0"
-    bootstrap_data["conf"]["WEBSERVER_PORT"] = 8088
-    
-    # Set the full server URL with prefix for API calls
-    bootstrap_data["conf"]["SUPERSET_WEBSERVER_ADDRESS"] = "0.0.0.0"
-    bootstrap_data["conf"]["SUPERSET_WEBSERVER_PORT"] = 8088
-    bootstrap_data["conf"]["SUPERSET_WEBSERVER_PROTOCOL"] = "http"
-    
-    # This is the key setting that tells frontend to prepend /insights to API calls
     bootstrap_data["conf"]["SERVER_ROOT"] = "/insights"
-    bootstrap_data["conf"]["API_BASE_URL"] = "/insights/api/v1/"
-    
-    # CRITICAL: Dynamic host detection for production compatibility
-    try:
-        # Get the current request host if available
-        if request:
-            current_host = request.host
-            protocol = "https" if request.is_secure else "http"
-        else:
-            # Fallback for local development
-            current_host = "localhost:8088"
-            protocol = "http"
-    except:
-        # Safe fallback when no request context
-        current_host = "localhost:8088"
-        protocol = "http"
-    
-    # Critical: Add SupersetClient configuration with dynamic host
-    bootstrap_data["conf"]["SUPERSET_CLIENT_CONFIG"] = {
-        "protocol": f"{protocol}:",
-        "host": current_host,
-        "baseURL": "/insights"
-    }
-    
-    # Additional fixes for dashboard loading - ensure feature flags are properly set
-    if "common" in bootstrap_data:
-        # Copy feature flags from common to conf for frontend access
-        feature_flags = bootstrap_data["common"].get("feature_flags", {})
-        bootstrap_data["conf"]["FEATURE_FLAGS"] = feature_flags.copy()
-        
-        # Ensure critical SPA mode flags are enabled
-        bootstrap_data["conf"]["FEATURE_FLAGS"]["SPA_MODE"] = True
-        bootstrap_data["conf"]["FEATURE_FLAGS"]["ENABLE_REACT_CRUD_VIEWS"] = True
     
     return bootstrap_data
 
@@ -314,7 +264,7 @@ COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
 
 # Guest token configuration for iframe
 PUBLIC_ROLE_LIKE_GAMMA = True
-GUEST_ROLE_NAME = "Public"
+# GUEST_ROLE_NAME = "Public"
 GUEST_TOKEN_JWT_SECRET = SECRET_KEY
 GUEST_TOKEN_JWT_ALGO = "HS256"
 GUEST_TOKEN_HEADER_NAME = "X-GuestToken"
@@ -334,17 +284,6 @@ SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SECURE = False  # Set to True in production with HTTPS
 SESSION_COOKIE_SAMESITE = 'Lax'
 SESSION_COOKIE_PATH = '/insights'  # Ensure cookies are scoped to URL prefix
-
-# Fix Flask-Login user loader to handle None users gracefully
-def user_loader_callback(user_id):
-    """Custom user loader that handles None users gracefully"""
-    try:
-        from superset import db
-        from superset.models import core
-        user = db.session.query(core.User).get(user_id)
-        return user if user and user.is_active else None
-    except Exception:
-        return None
 
 # Flask-AppBuilder URL prefix handling - ensure proper redirect behavior
 # CRITICAL: Configure Flask-AppBuilder for SPA mode
@@ -367,7 +306,6 @@ FAB_STATIC_URL_PATH = '/appbuilder'
 # Force all authentication views to use SPA mode
 FAB_AUTH_LIMITED_REG = False
 FAB_AUTH_TYPE = 1  # Database authentication
-FAB_ADD_SECURITY_VIEWS = True
 FAB_SECURITY_MANAGER_CLASS = 'superset.security.SupersetSecurityManager'
 
 # ========================
