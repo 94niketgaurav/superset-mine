@@ -71,7 +71,7 @@ const LocationPathnameLogger = () => {
 };
 
 const App = () => (
-  <Router>
+  <Router basename="/insights">
     <ScrollToTop />
     <LocationPathnameLogger />
     <RootContextProviders>
