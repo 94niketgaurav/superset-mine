@@ -1,66 +1,20 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
-
-# Simple Superset Configuration for local development with /insights prefix
-
-import os
-import logging
 from superset.config import *
-
-# ========================
-# STAGING ENVIRONMENT VARS
-# ========================
-os.environ.update({
-    'PYTHONUNBUFFERED': '1',
-    'COMPOSE_PROJECT_NAME': 'superset',
-    'DEV_MODE': 'false',
-    'DATABASE_DB': 'insights',
-    'DATABASE_HOST': '127.0.0.1',
-    'DATABASE_USER': 'insights',
-    'DATABASE_PORT': '8003',
-    'DATABASE_DIALECT': 'postgresql',
-    'REDIS_HOST': 'localhost',
-    'REDIS_PORT': '6379',
-    'SUPERSET_APP_ROOT': '/insights',  # Enable URL prefix middleware
-    'PYTHONPATH': '/app/pythonpath:/app/docker/pythonpath_dev',
-    'FLASK_DEBUG': 'false',
-    'SUPERSET_ENV': 'integration',
-    'SUPERSET_LOAD_EXAMPLES': 'yes',
-    'CYPRESS_CONFIG': 'true',
-    'SUPERSET_PORT': '8088',
-    'ENABLE_PLAYWRIGHT': 'false',
-    'PUPPETEER_SKIP_CHROMIUM_DOWNLOAD': 'true',
-    'BUILD_SUPERSET_FRONTEND_IN_DOCKER': 'false',
-    'SUPERSET_LOG_LEVEL': 'info',
-    'SUPERSET_GUEST_TOKEN_JWT_EXP_SECONDS': '43200',
-    'ALLOWED_ORIGINS': 'https://insights.314ecorp.tech,https://.*\\.okjeeves\\.tech',
-})
 
 # ========================
 # URL PREFIX CONFIGURATION
 # ========================
-APPLICATION_ROOT = "/insights"
-STATIC_ASSETS_PREFIX = "/insights"
+
+# With DispatcherMiddleware, the app should think it's at root
+APPLICATION_ROOT = "/"
+STATIC_ASSETS_PREFIX = ""
 WTF_CSRF_TIME_LIMIT = None
 ENABLE_PROXY_FIX= True
-
+SUPERSET_SECRET_KEY=os.getenv("SUPERSET_SECRET_KEY")
+PRODUCTION_SECRET_KEY=os.getenv("PRODUCTION_SECRET_KEY")
 # CRITICAL: Set static URL path - Flask will automatically prepend APPLICATION_ROOT
 STATIC_URL_PATH = "/static"
-
+SUPERSET_APP_ROOT= '/',
+ASSET_BASE_URL=os.getenv("ASSET_BASE_URL", "")
 # Flask URL prefix configuration
 WEBSERVER_ADDRESS = "0.0.0.0"
 WEBSERVER_PORT = 8088
@@ -90,14 +44,17 @@ if DATABASE_PASSWORD:
         f"{DATABASE_DIALECT}://"
         f"{DATABASE_USER}:{DATABASE_PASSWORD}@"
         f"{DATABASE_HOST}:{DATABASE_PORT}/{DATABASE_DB}"
-        "?sslmode=disable&connect_timeout=30"
+        "?sslmode=disable&connect_timeout=120"
     )
     
     SQLALCHEMY_ENGINE_OPTIONS = {
         "pool_pre_ping": True,
-        "pool_recycle": 3600,
+        "pool_recycle": 7200,  # Increased from 3600 to 7200 seconds (2 hours)
+        "pool_timeout": 120,   # Connection pool timeout
+        "pool_size": 20,       # Increased pool size for better performance
+        "max_overflow": 30,    # Allow more overflow connections
         "connect_args": {
-            "connect_timeout": 30,
+            "connect_timeout": 120,  # Increased from 30 to 120 seconds
             "sslmode": "disable"
         }
     }
@@ -110,13 +67,28 @@ REDIS_PORT = os.getenv("REDIS_PORT")
 
 CACHE_CONFIG = {
     "CACHE_TYPE": "RedisCache",
-    "CACHE_DEFAULT_TIMEOUT": 600,
+    "CACHE_DEFAULT_TIMEOUT": 3600,  # Increased from 600 to 3600 seconds (1 hour)
     "CACHE_KEY_PREFIX": "superset_local_",
     "CACHE_REDIS_HOST": REDIS_HOST,
     "CACHE_REDIS_PORT": REDIS_PORT,
     "CACHE_REDIS_DB": "1",
 }
 DATA_CACHE_CONFIG = CACHE_CONFIG
+
+# ========================
+# CHART DATA PERFORMANCE
+# ========================
+# Increase chart data query timeouts and caching
+CHART_DATA_CACHE_TIMEOUT = 7200     # Chart data cache for 2 hours
+RESULTS_BACKEND_TIMEOUT = 600       # Results backend timeout (10 minutes)
+EXPLORE_FORM_DATA_CACHE_CONFIG = {
+    "CACHE_TYPE": "RedisCache", 
+    "CACHE_DEFAULT_TIMEOUT": 7200,   # Form data cache for 2 hours
+    "CACHE_KEY_PREFIX": "form_data_",
+    "CACHE_REDIS_HOST": REDIS_HOST,
+    "CACHE_REDIS_PORT": REDIS_PORT,
+    "CACHE_REDIS_DB": "1",
+}
 
 # ========================
 # SPA MODE CONFIGURATION
@@ -169,17 +141,12 @@ FEATURE_FLAGS = {
 
 # CORS for iframe embedding
 ENABLE_CORS = True
+# Simplified CORS for iframe embedding
+allowed_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:8088,http://localhost:9000,https://insights.314ecorp.tech").split(",")
 CORS_OPTIONS = {
     'supports_credentials': True,
-    'allow_headers': [
-        'X-CSRFToken', 'Content-Type', 'Origin', 'X-Requested-With', 'Accept',
-        'Authorization', 'Cache-Control'
-    ],
-    'resources': {
-        '/api/*': {'origins': ['http://localhost:8088', 'http://localhost:9000', 'https://insights.314ecorp.tech', r'https://.*\.okjeeves\.tech']},
-        '/superset/*': {'origins': ['http://localhost:8088', 'http://localhost:9000', 'https://insights.314ecorp.tech', r'https://.*\.okjeeves\.tech']},
-        '/insights/*': {'origins': ['http://localhost:8088', 'http://localhost:9000', 'https://insights.314ecorp.tech', r'https://.*\.okjeeves\.tech']},
-    }
+    'allow_headers': ['X-CSRFToken', 'Content-Type', 'Authorization'],
+    'resources': {'/api/*': {'origins': allowed_origins}, '/insights/*': {'origins': allowed_origins}}
 }
 
 # Security headers for iframe embedding - Allow framing from allowed origins
@@ -196,9 +163,9 @@ DRILL_TO_DETAIL_TIME_RANGE = "P1W"  # Default time range for drill-down
 DRILL_TO_DETAIL_LIMIT = 10000       # Maximum rows for drill-to-detail
 
 # Chart interaction settings
-SUPERSET_WEBSERVER_TIMEOUT = 300    # Longer timeout for drill operations
-SQLLAB_TIMEOUT = 300                # SQL execution timeout for drill queries
-SQLLAB_ASYNC_TIME_LIMIT_SEC = 300   # Async query timeout
+SUPERSET_WEBSERVER_TIMEOUT = 600    # Increased from 300 to 600 seconds (10 minutes)
+SQLLAB_TIMEOUT = 600                # Increased from 300 to 600 seconds
+SQLLAB_ASYNC_TIME_LIMIT_SEC = 600   # Increased from 300 to 600 seconds
 
 # Enable modal popups for drill-to-detail (works in iframe)
 ENABLE_JAVASCRIPT_CONTROLS = True
@@ -221,15 +188,8 @@ CONTENT_SECURITY_POLICY_WARNING = False
 # ========================
 # AUTH & SECURITY
 # ========================
-# CRITICAL: Use the EXACT same key as production for ALL authentication
-PRODUCTION_SECRET_KEY = "nR7$kL2p%fG8mQ4tZw1H"  # Original 20-char production key
-
-# MUST use the exact same SECRET_KEY as production for existing users to login
-SECRET_KEY = PRODUCTION_SECRET_KEY
-
-# For JWT tokens that require 32+ bytes, we'll disable async queries temporarily
-# to avoid breaking existing authentication with the production key
-
+# Get SECRET_KEY from environment variable for deployment security
+SECRET_KEY = os.getenv("SECRET_KEY", "nR7$kL2p%fG8mQ4tZw1H")  # Default for development only
 # Custom encrypted field adapter using the staging decryption key
 from superset.utils.encrypt import AbstractEncryptedFieldAdapter, EncryptedType
 from typing import Any, Optional
@@ -244,19 +204,26 @@ class ProductionDecryptionAdapter(AbstractEncryptedFieldAdapter):
     ) -> TypeDecorator:
         # CRITICAL: Use the same encryption key as production
         # This ensures existing users and encrypted data can be decrypted
-        return EncryptedType(*args, PRODUCTION_SECRET_KEY, **kwargs)
+        return EncryptedType(*args, SECRET_KEY, **kwargs)
 
 # Use our custom adapter for encrypted fields
 SQLALCHEMY_ENCRYPTED_FIELD_TYPE_ADAPTER = ProductionDecryptionAdapter
 # Use the same secret key for all JWT operations to maintain compatibility
 GLOBAL_ASYNC_QUERIES_JWT_SECRET = SECRET_KEY
 
+# JWT Authentication configuration (optional - enables Bearer token support)
+JWT_ACCESS_TOKEN_EXPIRES = 86400  # 24 Hours
+JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days
+
 # Frontend configuration - ensure the frontend knows about URL prefix
 def bootstrap_overrides(bootstrap_data):
     """Add URL prefix information to bootstrap data"""
-    # Critical: Set the APPLICATION_ROOT so frontend knows to use /insights prefix
-    bootstrap_data["conf"]["APPLICATION_ROOT"] = "/insights"
-    bootstrap_data["conf"]["SERVER_ROOT"] = "/insights"
+    # With DispatcherMiddleware, app is at root, middleware handles /insights
+    bootstrap_data["conf"]["APPLICATION_ROOT"] = "/"
+    bootstrap_data["conf"]["SERVER_ROOT"] = "/"
+    
+    # Ensure frontend URLs don't double-prefix
+    bootstrap_data["conf"]["SUPERSET_WEBSERVER_BASEURL"] = ""
     
     return bootstrap_data
 
@@ -268,7 +235,7 @@ PUBLIC_ROLE_LIKE_GAMMA = True
 GUEST_TOKEN_JWT_SECRET = SECRET_KEY
 GUEST_TOKEN_JWT_ALGO = "HS256"
 GUEST_TOKEN_HEADER_NAME = "X-GuestToken"
-GUEST_TOKEN_JWT_EXP_SECONDS = int(os.getenv("SUPERSET_GUEST_TOKEN_JWT_EXP_SECONDS", "43200"))
+GUEST_TOKEN_JWT_EXP_SECONDS = int(os.getenv("SUPERSET_GUEST_TOKEN_JWT_EXP_SECONDS", "86400"))
 
 # Basic auth settings
 AUTH_USER_REGISTRATION = False
@@ -284,6 +251,7 @@ SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SECURE = False  # Set to True in production with HTTPS
 SESSION_COOKIE_SAMESITE = 'Lax'
 SESSION_COOKIE_PATH = '/insights'  # Ensure cookies are scoped to URL prefix
+WTF_CSRF_COOKIE_PATH = "/insights"
 
 # Flask-AppBuilder URL prefix handling - ensure proper redirect behavior
 # CRITICAL: Configure Flask-AppBuilder for SPA mode
@@ -335,8 +303,10 @@ logging.getLogger('sqlalchemy_utils.types.encrypted').setLevel(logging.WARNING)
 #
 # Note: Some database drivers may show warnings during startup but will work correctly
 
-print("✅ Simple Superset config loaded:")
-print(f"   - URL prefix: {APPLICATION_ROOT}")
-print(f"   - Database: {DATABASE_HOST}:{DATABASE_PORT}/{DATABASE_DB}")
-print(f"   - Redis: {REDIS_HOST}:{REDIS_PORT}")
-print(f"   - Ready for iframe embedding with /insights prefix!")
+# Only print config info if not in quiet mode
+if not os.getenv('SUPERSET_QUIET_MODE'):
+    print("✅ Simple Superset config loaded:")
+    print(f"   - URL prefix: {APPLICATION_ROOT}")
+    print(f"   - Database: {DATABASE_HOST}:{DATABASE_PORT}/{DATABASE_DB}")
+    print(f"   - Redis: {REDIS_HOST}:{REDIS_PORT}")
+    print(f"   - Ready for iframe embedding with /insights prefix!")
