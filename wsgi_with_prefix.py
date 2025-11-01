@@ -1,31 +1,11 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
-
-"""
-WSGI application with URL prefix support for Superset
-This handles both the application routes and static assets under /insights prefix
-"""
-
 import os
-# Set custom config module BEFORE importing superset
-# Force use of custom_superset_config (override any existing)
+from superset.app import create_app
+
+# Set SUPERSET_CONFIG environment variable for backward compatibility
 os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
 
-from superset.app import create_app
+# Explicitly pass the superset config module (following test_app.py pattern)
+superset_config_module = os.environ.get('SUPERSET_CONFIG', 'custom_superset_config')
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
 from werkzeug.wrappers import Response
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -35,13 +15,23 @@ except ImportError:
     from werkzeug.middleware.shared_data import SharedDataMiddleware
 
 def simple_app(environ, start_response):
-    """Simple app for root path - returns 404 for non-insights paths"""
+    """Simple app for root path - redirects to /insights"""
     path = environ.get('PATH_INFO', '')
+    
+    # Redirect API calls and static assets to /insights
     if path.startswith('/api/') or path.startswith('/static/'):
-        # These should go to insights, return 404 to indicate wrong routing
-        response = Response('Not Found - try /insights' + path, status=404)
+        new_location = '/insights' + path
+        query_string = environ.get('QUERY_STRING', '')
+        if query_string:
+            new_location += '?' + query_string
+        
+        response = Response(
+            status=302,
+            headers=[('Location', new_location)]
+        )
         return response(environ, start_response)
     
+    # Root path shows Superset info
     response = Response(
         'Superset is running at <a href="/insights/">/insights/</a>', 
         status=200, 
@@ -49,30 +39,30 @@ def simple_app(environ, start_response):
     )
     return response(environ, start_response)
 
-# Create Superset application with proper static URL path
-app = create_app()
-# Ensure static files are served with the /insights prefix
-app.static_url_path = '/insights/static'
+# Create Superset application with explicit config module (following test_app.py pattern)
+app = create_app(superset_config_module=superset_config_module)
+# Static URL path is configured in config file - don't override here
 
-# Configure Flask to generate URLs with the /insights prefix
-# This ensures all internal redirects include the prefix
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+# Configure Flask to work properly behind reverse proxy
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 # APPLICATION_ROOT is already set in custom_superset_config.py
 # No need to override here as it would conflict
 
-# Configure static assets to be served under the prefix
-# This ensures CSS, JS, images are available at /insights/static/*
+# Configure static assets to be served efficiently
+# Since we're using DispatcherMiddleware, static files should be served directly
 static_files = {}
 if hasattr(app, 'static_folder') and app.static_folder:
     static_files['/static'] = app.static_folder
 
-# Flask-AppBuilder static files are now served via symlink in superset/static/appbuilder
-# No need for additional middleware
+# Add additional static file paths for webpack assets
+import os
+if os.path.exists('superset/static'):
+    static_files['/static'] = os.path.abspath('superset/static')
 
-# Wrap app with static file middleware first
+# Wrap app with static file middleware for better performance
 if static_files:
-    app = SharedDataMiddleware(app, static_files)
+    app = SharedDataMiddleware(app, static_files, cache=True, cache_timeout=3600)
 
 # Custom WSGI middleware that fixes redirect URLs to include /insights prefix
 class InsightsRedirectMiddleware:
@@ -86,14 +76,17 @@ class InsightsRedirectMiddleware:
             for header_name, header_value in response_headers:
                 if header_name.lower() == 'location':
                     # If the location header is a relative URL without /insights, add it
-                    if header_value.startswith('/') and not header_value.startswith('/insights'):
+                    # But avoid double-prefixing
+                    if header_value.startswith('/') and not header_value.startswith('/insights') and not header_value.startswith('/api/'):
                         header_value = '/insights' + header_value
+                    # Fix double prefix issue: /insights/insights -> /insights
+                    elif header_value.startswith('/insights/insights'):
+                        header_value = header_value.replace('/insights/insights', '/insights', 1)
                 new_headers.append((header_name, header_value))
             return start_response(status, new_headers, exc_info)
         
-        # Critical: Set both SCRIPT_NAME and PATH_INFO correctly for Flask URL generation
-        # Since this middleware is only applied inside the DispatcherMiddleware for /insights,
-        # PATH_INFO already has /insights stripped, so just set SCRIPT_NAME
+        # Critical: Set SCRIPT_NAME for Flask URL generation
+        # PATH_INFO already has /insights stripped by DispatcherMiddleware
         environ['SCRIPT_NAME'] = '/insights'
         
         # Ensure HTTP_HOST is set for proper URL generation
@@ -105,43 +98,10 @@ class InsightsRedirectMiddleware:
 # Apply the custom middleware to fix redirects
 app = InsightsRedirectMiddleware(app)
 
-# Create a middleware that redirects API calls to the correct prefix
-class APIRedirectMiddleware:
-    def __init__(self, app):
-        self.app = app
-        
-    def __call__(self, environ, start_response):
-        path = environ.get('PATH_INFO', '')
-        method = environ.get('REQUEST_METHOD', 'GET')
-        
-        # If API call or static asset is made without /insights prefix, redirect it
-        if path.startswith('/api/') or path.startswith('/superset/') or path.startswith('/static/'):
-            # Return redirect to correct path
-            new_location = '/insights' + path
-            query_string = environ.get('QUERY_STRING', '')
-            if query_string:
-                new_location += '?' + query_string
-            
-            # Use 307 Temporary Redirect for POST/PUT/PATCH to preserve HTTP method
-            # Use 302 Found for GET requests (traditional redirect)
-            if method in ['POST', 'PUT', 'PATCH', 'DELETE']:
-                status = '307 Temporary Redirect'
-            else:
-                status = '302 Found'
-            
-            response_headers = [('Location', new_location), ('Content-Type', 'text/html')]
-            start_response(status, response_headers, None)
-            
-            body = f'<html><body><p>Redirecting to <a href="{new_location}">{new_location}</a></p></body></html>'
-            return [body.encode('utf-8')]
-            
-        return self.app(environ, start_response)
-
-# Apply API redirect middleware to simple app
-redirected_simple_app = APIRedirectMiddleware(simple_app)
+# Simple root app without redirect middleware to avoid 307 redirects
 
 # Wrap with URL prefix middleware  
-application = DispatcherMiddleware(redirected_simple_app, {'/insights': app})
+application = DispatcherMiddleware(simple_app, {'/insights': app})
 
 if __name__ == '__main__':
     from werkzeug.serving import run_simple

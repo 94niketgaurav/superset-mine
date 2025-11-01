@@ -222,7 +222,10 @@ def bootstrap_overrides(bootstrap_data):
     bootstrap_data["conf"]["APPLICATION_ROOT"] = "/"
     bootstrap_data["conf"]["SERVER_ROOT"] = "/"
     
-    # Ensure frontend URLs don't double-prefix
+    # Force the correct API base - this prevents wrong method calls
+    bootstrap_data["conf"]["SUPERSET_WEBSERVER_ADDRESS"] = "0.0.0.0"
+    bootstrap_data["conf"]["SUPERSET_WEBSERVER_PORT"] = 8088
+    bootstrap_data["conf"]["SUPERSET_WEBSERVER_PROTOCOL"] = "http"
     bootstrap_data["conf"]["SUPERSET_WEBSERVER_BASEURL"] = ""
     
     return bootstrap_data
