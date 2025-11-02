@@ -63,6 +63,9 @@ export function getHostName(allowDomainSharding = false) {
 }
 
 export function getAnnotationJsonUrl(slice_id, force) {
+  // Temporarily disable annotation URLs to test GET vs POST requests
+  return null;
+  
   if (slice_id === null || slice_id === undefined) {
     return null;
   }

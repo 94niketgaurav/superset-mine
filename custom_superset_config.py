@@ -19,13 +19,37 @@ ASSET_BASE_URL=os.getenv("ASSET_BASE_URL", "")
 WEBSERVER_ADDRESS = "0.0.0.0"
 WEBSERVER_PORT = 8088
 
+# KVRocks Redis cache configuration
+CACHE_CONFIG = {
+    'CACHE_TYPE': 'RedisCache',
+    'CACHE_DEFAULT_TIMEOUT': 300,
+    'CACHE_KEY_PREFIX': 'superset_',
+    'CACHE_REDIS_HOST': os.getenv('REDIS_HOST', 'localhost'),
+    'CACHE_REDIS_PORT': int(os.getenv('REDIS_PORT', '6379')),
+}
+
+# Only add password if it's set in environment variables
+redis_password = os.getenv('REDIS_PASSWORD')
+if redis_password:
+    CACHE_CONFIG['CACHE_REDIS_PASSWORD'] = redis_password
+
+# Only add DB number if it's set in environment variables (KVRocks might not use this)
+redis_db = os.getenv('REDIS_DB')
+if redis_db:
+    CACHE_CONFIG['CACHE_REDIS_DB'] = int(redis_db)
+
+# Additional cache configs for different cache types
+DATA_CACHE_CONFIG = CACHE_CONFIG.copy()
+EXPLORE_FORM_DATA_CACHE_CONFIG = CACHE_CONFIG.copy()
+FILTER_STATE_CACHE_CONFIG = CACHE_CONFIG.copy()
+
 # Frontend needs to know about the URL prefix
 SUPERSET_WEBSERVER_ADDRESS = "0.0.0.0"
 SUPERSET_WEBSERVER_PORT = 8088
 SUPERSET_WEBSERVER_PROTOCOL = "http"
 
 # Force Flask to be aware of the URL prefix for all URL generation
-SEND_FILE_MAX_AGE_DEFAULT = 31536000
+SEND_FILE_MAX_AGE_DEFAULT = 0  # Disable caching for development
 URL_SCHEME = 'http'
 
 # ========================
@@ -127,7 +151,7 @@ FEATURE_FLAGS = {
     
     # Modal and popup features for drill-to-detail
     "ENABLE_JAVASCRIPT_CONTROLS": True,
-    "ALERT_REPORTS": False,  # Disable email alerts in iframe
+    "ALERT_REPORTS": True,  # Disable email alerts in iframe
     
     # UI features (some disabled for cleaner iframe)
     "DISABLE_SHARE_CHART": True,   # Hide share buttons
@@ -189,7 +213,7 @@ CONTENT_SECURITY_POLICY_WARNING = False
 # AUTH & SECURITY
 # ========================
 # Get SECRET_KEY from environment variable for deployment security
-SECRET_KEY = os.getenv("SECRET_KEY", "nR7$kL2p%fG8mQ4tZw1H")  # Default for development only
+SECRET_KEY = os.getenv("SECRET_KEY")  # Default for development only
 # Custom encrypted field adapter using the staging decryption key
 from superset.utils.encrypt import AbstractEncryptedFieldAdapter, EncryptedType
 from typing import Any, Optional
@@ -222,11 +246,24 @@ def bootstrap_overrides(bootstrap_data):
     bootstrap_data["conf"]["APPLICATION_ROOT"] = "/"
     bootstrap_data["conf"]["SERVER_ROOT"] = "/"
     
-    # Force the correct API base - this prevents wrong method calls
+    # CRITICAL: Don't set SUPERSET_WEBSERVER_BASEURL - let WSGI middleware handle prefixes
+    # This prevents double prefix issues (/insights/insights/)
     bootstrap_data["conf"]["SUPERSET_WEBSERVER_ADDRESS"] = "0.0.0.0"
     bootstrap_data["conf"]["SUPERSET_WEBSERVER_PORT"] = 8088
     bootstrap_data["conf"]["SUPERSET_WEBSERVER_PROTOCOL"] = "http"
-    bootstrap_data["conf"]["SUPERSET_WEBSERVER_BASEURL"] = ""
+    # bootstrap_data["conf"]["SUPERSET_WEBSERVER_BASEURL"] = "/insights"  # Removed to prevent double prefix
+    
+    # CRITICAL: Set static assets base URL for frontend - these need the prefix
+    bootstrap_data["conf"]["STATIC_ASSETS_BASE_URL"] = "/insights/static"
+    bootstrap_data["conf"]["STATIC_ASSETS_PREFIX"] = "/insights"
+    
+    # Basic webserver config
+    bootstrap_data["conf"]["WEBSERVER_ADDRESS"] = "0.0.0.0"
+    bootstrap_data["conf"]["WEBSERVER_PORT"] = 8088
+    
+    # Ensure API client uses correct base URL and methods
+    bootstrap_data["conf"]["SUPERSET_WEBSERVER_TIMEOUT"] = 600
+    bootstrap_data["conf"]["ENABLE_CORS"] = True
     
     return bootstrap_data
 

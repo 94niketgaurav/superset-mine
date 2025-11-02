@@ -15,11 +15,12 @@ except ImportError:
     from werkzeug.middleware.shared_data import SharedDataMiddleware
 
 def simple_app(environ, start_response):
-    """Simple app for root path - redirects to /insights"""
+    """Simple app for root path - handles redirects based on HTTP method"""
     path = environ.get('PATH_INFO', '')
+    method = environ.get('REQUEST_METHOD', 'GET')
     
-    # Redirect API calls and static assets to /insights
-    if path.startswith('/api/') or path.startswith('/static/'):
+    # Always redirect static assets to /insights
+    if path.startswith('/static/'):
         new_location = '/insights' + path
         query_string = environ.get('QUERY_STRING', '')
         if query_string:
@@ -30,6 +31,38 @@ def simple_app(environ, start_response):
             headers=[('Location', new_location)]
         )
         return response(environ, start_response)
+    
+    # Handle API calls based on HTTP method
+    if path.startswith('/api/'):
+        new_location = '/insights' + path
+        query_string = environ.get('QUERY_STRING', '')
+        if query_string:
+            new_location += '?' + query_string
+        
+        # For GET requests, use 302 redirect (safe, stays GET)
+        if method == 'GET':
+            response = Response(
+                status=302,
+                headers=[('Location', new_location)]
+            )
+            return response(environ, start_response)
+        
+        # For POST requests, use 307 redirect (preserves POST method)
+        elif method == 'POST':
+            response = Response(
+                status=307,
+                headers=[('Location', new_location)]
+            )
+            return response(environ, start_response)
+        
+        # For other methods, return 404 to be safe
+        else:
+            response = Response(
+                'API endpoints are available at /insights/api/', 
+                status=404, 
+                content_type='text/plain'
+            )
+            return response(environ, start_response)
     
     # Root path shows Superset info
     response = Response(
@@ -75,19 +108,30 @@ class InsightsRedirectMiddleware:
             new_headers = []
             for header_name, header_value in response_headers:
                 if header_name.lower() == 'location':
-                    # If the location header is a relative URL without /insights, add it
-                    # But avoid double-prefixing
-                    if header_value.startswith('/') and not header_value.startswith('/insights') and not header_value.startswith('/api/'):
-                        header_value = '/insights' + header_value
-                    # Fix double prefix issue: /insights/insights -> /insights
-                    elif header_value.startswith('/insights/insights'):
-                        header_value = header_value.replace('/insights/insights', '/insights', 1)
+                    # Handle different types of URLs more carefully
+                    if header_value.startswith('http://') or header_value.startswith('https://'):
+                        # Full URLs - check for localhost and add prefix if needed
+                        if '://localhost:8088/' in header_value or '://127.0.0.1:8088/' in header_value:
+                            if '/insights/' not in header_value:
+                                header_value = header_value.replace('://localhost:8088/', '://localhost:8088/insights/')
+                                header_value = header_value.replace('://127.0.0.1:8088/', '://127.0.0.1:8088/insights/')
+                            # Fix double prefix in full URLs
+                            header_value = header_value.replace('/insights/insights/', '/insights/')
+                    elif header_value.startswith('/'):
+                        # Relative URLs - be more selective about when to add prefix
+                        if not header_value.startswith('/insights') and not header_value.startswith('/api/') and not header_value.startswith('/static/'):
+                            # Only add prefix to Superset application paths
+                            if any(path in header_value for path in ['/superset/', '/dashboard/', '/explore/', '/login', '/logout']):
+                                header_value = '/insights' + header_value
+                        # Fix any double prefix issues
+                        elif header_value.startswith('/insights/insights'):
+                            header_value = header_value.replace('/insights/insights', '/insights', 1)
                 new_headers.append((header_name, header_value))
             return start_response(status, new_headers, exc_info)
         
         # Critical: Set SCRIPT_NAME for Flask URL generation
         # PATH_INFO already has /insights stripped by DispatcherMiddleware
-        environ['SCRIPT_NAME'] = '/insights'
+        environ['SCRIPT_NAME'] = ''
         
         # Ensure HTTP_HOST is set for proper URL generation
         if not environ.get('HTTP_HOST'):
