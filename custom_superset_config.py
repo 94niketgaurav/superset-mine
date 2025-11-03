@@ -1,8 +1,32 @@
 from superset.config import *
+import logging
 
-# ========================
-# URL PREFIX CONFIGURATION
-# ========================
+# Enable debug logging for URL routing
+logging.basicConfig(level=logging.DEBUG)
+
+# Flask app initialization hook for request logging
+def FLASK_APP_MUTATOR(app):
+    """Mutator function to add request logging to Flask app"""
+    # @app.before_request
+    # def log_request():
+    #     from flask import request
+    #     print(f'🔍 Flask request: {request.method} {request.path} -> Full URL: {request.url}')
+    #     print(f'   - Request headers: Host={request.headers.get("Host")}, X-Forwarded-Host={request.headers.get("X-Forwarded-Host")}')
+    #     print(f'   - Flask url_root: {request.url_root}, base_url: {request.base_url}')
+    #     print(f'   - SCRIPT_NAME: {request.environ.get("SCRIPT_NAME", "")}, PATH_INFO: {request.environ.get("PATH_INFO", "")}')
+    
+    @app.after_request
+    def log_response(response):
+        from flask import request
+        if response.status_code in [301, 302, 307, 308]:
+            location = response.headers.get('Location', '')
+            # print(f'🔄 REDIRECT DETECTED: {response.status_code} to {location}')
+            # print(f'   - Original request: {request.method} {request.path}')
+            print(f'Full original URL: {request.url}')
+            if '/insights/insights/' in location:
+                print(f'   - ❌ DOUBLE PREFIX DETECTED in redirect location!')
+        return response
+    return app
 
 # Flask needs to know it's under /insights for proper URL generation
 APPLICATION_ROOT = "/insights"
@@ -13,7 +37,7 @@ SUPERSET_SECRET_KEY=os.getenv("SUPERSET_SECRET_KEY")
 PRODUCTION_SECRET_KEY=os.getenv("PRODUCTION_SECRET_KEY")
 # CRITICAL: Set static URL path - Flask will automatically prepend APPLICATION_ROOT
 STATIC_URL_PATH = "/static"
-SUPERSET_APP_ROOT= '/',
+SUPERSET_APP_ROOT= os.getenv("SUPERSET_APP_ROOT", "/")
 ASSET_BASE_URL=os.getenv("ASSET_BASE_URL", "")
 # Flask URL prefix configuration
 WEBSERVER_ADDRESS = "0.0.0.0"
@@ -78,7 +102,7 @@ if DATABASE_PASSWORD and DATABASE_PORT and DATABASE_HOST:
         "pool_size": 20,       # Increased pool size for better performance
         "max_overflow": 30,    # Allow more overflow connections
         "connect_args": {
-            "connect_timeout": 120,  # Increased from 30 to 120 seconds
+            "connect_timeout": 600,  # Increased from 30 to 120 seconds
             "sslmode": "disable"
         }
     }
@@ -157,7 +181,7 @@ FEATURE_FLAGS = {
     "DISABLE_SHARE_CHART": True,   # Hide share buttons
     "DISABLE_EDIT_CHART": True,   # Allow editing for drill-to-detail
     "THUMBNAILS": True,           # Disable to avoid database issues
-    "OMNIBAR": False,              # Disable global search in iframe
+    "OMNIBAR": True,              # Disable global search in iframe
     
     # Disable analytics tracking that causes external redirects
     "SCARF_ANALYTICS": False,
@@ -242,20 +266,23 @@ JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days
 # Frontend configuration - ensure the frontend knows about URL prefix
 def bootstrap_overrides(bootstrap_data):
     """Add URL prefix information to bootstrap data"""
-    # Set APPLICATION_ROOT to /insights so frontend API client adds prefix
-    bootstrap_data["conf"]["APPLICATION_ROOT"] = "/insights"
-    bootstrap_data["conf"]["SERVER_ROOT"] = "/insights"
     
-    # CRITICAL: Don't set SUPERSET_WEBSERVER_BASEURL - let WSGI middleware handle prefixes
+    # CRITICAL: Set APPLICATION_ROOT for API calls - they work correctly
+    # The double prefix was from window.location.href = "/absolute/path/" in SaveModal.tsx
+    bootstrap_data["conf"]["APPLICATION_ROOT"] = "/insights"
+    
+    print("🔧 Bootstrap config: APPLICATION_ROOT set to /insights for API calls")
+    print("   - Fixed SaveModal.tsx to use relative URLs for navigation")
+    
     # This prevents double prefix issues (/insights/insights/)
     bootstrap_data["conf"]["SUPERSET_WEBSERVER_ADDRESS"] = "0.0.0.0"
     bootstrap_data["conf"]["SUPERSET_WEBSERVER_PORT"] = 8088
     bootstrap_data["conf"]["SUPERSET_WEBSERVER_PROTOCOL"] = "http"
     # bootstrap_data["conf"]["SUPERSET_WEBSERVER_BASEURL"] = "/insights"  # Removed to prevent double prefix
     
-    # CRITICAL: Set static assets base URL for frontend - these need the prefix
-    bootstrap_data["conf"]["STATIC_ASSETS_BASE_URL"] = "/insights/static"
-    bootstrap_data["conf"]["STATIC_ASSETS_PREFIX"] = "/insights"
+
+    bootstrap_data["conf"]["STATIC_ASSETS_BASE_URL"] = "/static"  # Relative to /insights base
+    bootstrap_data["conf"]["STATIC_ASSETS_PREFIX"] = ""         # No additional prefix needed
     
     # Basic webserver config
     bootstrap_data["conf"]["WEBSERVER_ADDRESS"] = "0.0.0.0"
@@ -324,24 +351,6 @@ ENABLE_TIME_ROTATE = True
 
 # Suppress common development warnings
 logging.getLogger('sqlalchemy_utils.types.encrypted').setLevel(logging.WARNING)
-
-# ========================
-# DATABASE ENGINE SUPPORT  
-# ========================
-# Available database connectors (install extras as needed):
-# 
-# StarRocks: pip install "apache-superset[starrocks]" 
-#   - Uses starrocks>=1.0.0, <1.1.0 for SQLAlchemy 1.4 compatibility
-#   - Connects via MySQL protocol with StarRocks-specific optimizations
-#
-# Apache Hive/Spark: pip install "apache-superset[spark]"  
-#   - Uses PyHive with thrift protocol
-#   - Includes SASL authentication support
-#
-# Other supported databases: postgresql, mysql, sqlite, bigquery, snowflake, 
-# redshift, clickhouse, presto, trino, databricks, and many more
-#
-# Note: Some database drivers may show warnings during startup but will work correctly
 
 # Only print config info if not in quiet mode
 if not os.getenv('SUPERSET_QUIET_MODE'):

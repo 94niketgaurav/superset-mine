@@ -25,7 +25,8 @@ def simple_app(environ, start_response):
         '/rowlevelsecurity/', '/superset/', '/dashboard/', '/explore/', 
         '/login', '/logout', '/sqllab/', '/tableschemamodelview/', 
         '/datasourcemodelview/', '/databaseview/', '/chartmodelview/',
-        '/dashboardmodelview/', '/savedqueryview/', '/csstemplatemodelview/'
+        '/dashboardmodelview/', '/savedqueryview/', '/csstemplatemodelview/',
+        '/datasource/'  # Add datasource endpoint for drill-to-detail samples
     ]
     
     # Check if this path should be redirected
@@ -59,6 +60,18 @@ def simple_app(environ, start_response):
 
 # Create Superset application with explicit config module (following test_app.py pattern)
 app = create_app(superset_config_module=superset_config_module)
+
+# Apply FLASK_APP_MUTATOR if it exists in the config
+try:
+    config_module = __import__(superset_config_module)
+    if hasattr(config_module, 'FLASK_APP_MUTATOR'):
+        print(f"🔧 Applying FLASK_APP_MUTATOR from {superset_config_module}")
+        app = config_module.FLASK_APP_MUTATOR(app)
+    else:
+        print(f"⚠️  FLASK_APP_MUTATOR not found in {superset_config_module}")
+except ImportError as e:
+    print(f"❌ Could not import {superset_config_module}: {e}")
+
 # Static URL path is configured in config file - don't override here
 
 # Configure Flask to work properly behind reverse proxy

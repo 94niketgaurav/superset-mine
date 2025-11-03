@@ -70,7 +70,7 @@ const LocationPathnameLogger = () => {
   return <></>;
 };
 
-export const BASENAME = process.env.SUPERSET_APP_ROOT || '/';
+export const BASENAME = '/insights';
 
 const App = () => (
   <Router basename={BASENAME}>
