@@ -15,54 +15,40 @@ except ImportError:
     from werkzeug.middleware.shared_data import SharedDataMiddleware
 
 def simple_app(environ, start_response):
-    """Simple app for root path - handles redirects based on HTTP method"""
+    """Simple app for root path - redirects all Superset requests to /insights"""
     path = environ.get('PATH_INFO', '')
     method = environ.get('REQUEST_METHOD', 'GET')
     
-    # Always redirect static assets to /insights
-    if path.startswith('/static/'):
+    # List of paths that should be redirected to /insights
+    superset_paths = [
+        '/static/', '/api/', '/users/', '/roles/', '/logmodelview/', 
+        '/rowlevelsecurity/', '/superset/', '/dashboard/', '/explore/', 
+        '/login', '/logout', '/sqllab/', '/tableschemamodelview/', 
+        '/datasourcemodelview/', '/databaseview/', '/chartmodelview/',
+        '/dashboardmodelview/', '/savedqueryview/', '/csstemplatemodelview/',
+        '/datasource/'  # Add datasource endpoint for drill-to-detail samples
+    ]
+    
+    # Check if this path should be redirected
+    should_redirect = any(path.startswith(sp) for sp in superset_paths)
+    
+    if should_redirect:
         new_location = '/insights' + path
         query_string = environ.get('QUERY_STRING', '')
         if query_string:
             new_location += '?' + query_string
         
+        # For POST/PUT/PATCH requests, use 307 to preserve method
+        if method in ['POST', 'PUT', 'PATCH', 'DELETE']:
+            status = 307
+        else:
+            status = 302
+        
         response = Response(
-            status=302,
+            status=status,
             headers=[('Location', new_location)]
         )
         return response(environ, start_response)
-    
-    # Handle API calls based on HTTP method
-    if path.startswith('/api/'):
-        new_location = '/insights' + path
-        query_string = environ.get('QUERY_STRING', '')
-        if query_string:
-            new_location += '?' + query_string
-        
-        # For GET requests, use 302 redirect (safe, stays GET)
-        if method == 'GET':
-            response = Response(
-                status=302,
-                headers=[('Location', new_location)]
-            )
-            return response(environ, start_response)
-        
-        # For POST requests, use 307 redirect (preserves POST method)
-        elif method == 'POST':
-            response = Response(
-                status=307,
-                headers=[('Location', new_location)]
-            )
-            return response(environ, start_response)
-        
-        # For other methods, return 404 to be safe
-        else:
-            response = Response(
-                'API endpoints are available at /insights/api/', 
-                status=404, 
-                content_type='text/plain'
-            )
-            return response(environ, start_response)
     
     # Root path shows Superset info
     response = Response(
@@ -74,6 +60,18 @@ def simple_app(environ, start_response):
 
 # Create Superset application with explicit config module (following test_app.py pattern)
 app = create_app(superset_config_module=superset_config_module)
+
+# Apply FLASK_APP_MUTATOR if it exists in the config
+try:
+    config_module = __import__(superset_config_module)
+    if hasattr(config_module, 'FLASK_APP_MUTATOR'):
+        print(f"🔧 Applying FLASK_APP_MUTATOR from {superset_config_module}")
+        app = config_module.FLASK_APP_MUTATOR(app)
+    else:
+        print(f"⚠️  FLASK_APP_MUTATOR not found in {superset_config_module}")
+except ImportError as e:
+    print(f"❌ Could not import {superset_config_module}: {e}")
+
 # Static URL path is configured in config file - don't override here
 
 # Configure Flask to work properly behind reverse proxy
@@ -139,8 +137,8 @@ class InsightsRedirectMiddleware:
         
         return self.app(environ, custom_start_response)
 
-# Apply the custom middleware to fix redirects
-app = InsightsRedirectMiddleware(app)
+# Skip custom redirect middleware since Flask APPLICATION_ROOT handles URL generation
+# app = InsightsRedirectMiddleware(app)
 
 # Simple root app without redirect middleware to avoid 307 redirects
 

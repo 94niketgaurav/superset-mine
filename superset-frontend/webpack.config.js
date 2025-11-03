@@ -111,12 +111,14 @@ const plugins = [
     writeToFileEmit: isDevMode && !isDevServer,
   }),
 
+
   // expose mode variable to other modules
   new webpack.DefinePlugin({
     'process.env.WEBPACK_MODE': JSON.stringify(mode),
     'process.env.REDUX_DEFAULT_MIDDLEWARE':
       process.env.REDUX_DEFAULT_MIDDLEWARE,
     'process.env.SCARF_ANALYTICS': JSON.stringify(process.env.SCARF_ANALYTICS),
+    'process.env.SUPERSET_APP_ROOT': JSON.stringify(process.env.SUPERSET_APP_ROOT),
   }),
 
   new CopyPlugin({
