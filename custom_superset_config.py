@@ -4,8 +4,8 @@ from superset.config import *
 # URL PREFIX CONFIGURATION
 # ========================
 
-# With DispatcherMiddleware, the app should think it's at root
-APPLICATION_ROOT = "/"
+# Flask needs to know it's under /insights for proper URL generation
+APPLICATION_ROOT = "/insights"
 STATIC_ASSETS_PREFIX = ""
 WTF_CSRF_TIME_LIMIT = None
 ENABLE_PROXY_FIX= True
@@ -63,7 +63,7 @@ DATABASE_PORT = os.getenv("DATABASE_PORT")
 DATABASE_DB = os.getenv("DATABASE_DB")
 
 # Override the SQLAlchemy database URI
-if DATABASE_PASSWORD:
+if DATABASE_PASSWORD and DATABASE_PORT and DATABASE_HOST:
     SQLALCHEMY_DATABASE_URI = (
         f"{DATABASE_DIALECT}://"
         f"{DATABASE_USER}:{DATABASE_PASSWORD}@"
@@ -242,9 +242,9 @@ JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days
 # Frontend configuration - ensure the frontend knows about URL prefix
 def bootstrap_overrides(bootstrap_data):
     """Add URL prefix information to bootstrap data"""
-    # With DispatcherMiddleware, app is at root, middleware handles /insights
-    bootstrap_data["conf"]["APPLICATION_ROOT"] = "/"
-    bootstrap_data["conf"]["SERVER_ROOT"] = "/"
+    # Set APPLICATION_ROOT to /insights so frontend API client adds prefix
+    bootstrap_data["conf"]["APPLICATION_ROOT"] = "/insights"
+    bootstrap_data["conf"]["SERVER_ROOT"] = "/insights"
     
     # CRITICAL: Don't set SUPERSET_WEBSERVER_BASEURL - let WSGI middleware handle prefixes
     # This prevents double prefix issues (/insights/insights/)
