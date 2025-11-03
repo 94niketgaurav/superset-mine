@@ -64,6 +64,7 @@ import ActionButtons from './ActionButtons';
 import Horizontal from './Horizontal';
 import Vertical from './Vertical';
 import { useSelectFiltersInScope } from '../state';
+import { BASENAME } from 'src/views/App';
 
 // FilterBar is just being hidden as it must still
 // render fully due to encapsulated logics
@@ -120,8 +121,8 @@ const publishDataMask = debounce(
     // replace params only when current page is /superset/dashboard
     // this prevents a race condition between updating filters and navigating to Explore
     if (window.location.pathname.includes('/superset/dashboard')) {
-      history.location.pathname = window.location.pathname;
       history.replace({
+        pathname: window.location.pathname.replace(BASENAME, ''),
         search: newParams.toString(),
       });
     }
