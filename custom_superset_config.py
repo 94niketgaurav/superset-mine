@@ -157,6 +157,7 @@ FEATURE_FLAGS = {
     # Core embedding features
     "EMBEDDED_SUPERSET": True,
     "EMBEDDABLE_CHARTS": True,
+    "EMBEDDED_SUPERSET_DEBUG": True,
     "DASHBOARD_NATIVE_FILTERS": True,
     "GLOBAL_ASYNC_QUERIES": False,  # Disable temporarily to test basic functionality
     "ENABLE_TEMPLATE_PROCESSING": True,
@@ -271,22 +272,9 @@ JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days
 JWT_SECRET_KEY = SECRET_KEY
 JWT_ALGORITHM = "HS256"
 
-# CRITICAL: Set the correct base URL for guest token audience validation  
-# IMPORTANT: WEBDRIVER_BASEURL should be the INTERNAL container URL for JWT validation
-# But GUEST_TOKEN_JWT_AUDIENCE should be the EXTERNAL public URL that matches the token
-WEBDRIVER_BASEURL = os.getenv("WEBDRIVER_BASEURL", "http://insights:8088/")
-WEBDRIVER_BASEURL_USER_FRIENDLY = "https://insights.314ecorp.tech/insights"
-
-# Explicit guest token audience configuration - this should match the token's "aud" claim
-GUEST_TOKEN_JWT_AUDIENCE = "https://insights.314ecorp.tech/insights"
-
-# Debug: Print the actual values being used
-print(f"🔧 JWT Config Debug:")
-print(f"   - WEBDRIVER_BASEURL: {WEBDRIVER_BASEURL}")
-print(f"   - GUEST_TOKEN_JWT_AUDIENCE: {GUEST_TOKEN_JWT_AUDIENCE}")
-print(f"   - SECRET_KEY set: {bool(SECRET_KEY)}")
-print(f"   - GUEST_TOKEN_JWT_SECRET set: {bool(os.getenv('GUEST_TOKEN_JWT_SECRET') or SECRET_KEY)}")
-
+WEBDRIVER_BASEURL = os.getenv("WEBDRIVER_BASEURL", "http://superset:8088/insights")
+WEBDRIVER_BASEURL_USER_FRIENDLY = os.getenv("WEBDRIVER_BASEURL_USER_FRIENDLY",WEBDRIVER_BASEURL)
+GUEST_TOKEN_JWT_AUDIENCE = os.getenv("GUEST_TOKEN_JWT_AUDIENCE", "http://superset:8088/insights")
 # Frontend configuration - ensure the frontend knows about URL prefix
 def bootstrap_overrides(bootstrap_data):
     """Add URL prefix information to bootstrap data"""
@@ -321,8 +309,7 @@ def bootstrap_overrides(bootstrap_data):
 COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
 
 # Guest token configuration for iframe
-PUBLIC_ROLE_LIKE_GAMMA = True
-GUEST_ROLE_NAME = "Gamma"
+GUEST_ROLE_NAME = "Admin"
 GUEST_TOKEN_JWT_SECRET = SECRET_KEY
 GUEST_TOKEN_JWT_ALGO = "HS256"
 GUEST_TOKEN_HEADER_NAME = "X-GuestToken"
@@ -331,9 +318,18 @@ GUEST_TOKEN_JWT_EXP_SECONDS = int(os.getenv("SUPERSET_GUEST_TOKEN_JWT_EXP_SECOND
 # Enable guest token authentication
 ENABLE_GUEST_TOKEN = True
 
+# Configure Talisman for iframe embedding
+TALISMAN_CONFIG = {
+    "content_security_policy": {
+        "frame-ancestors": ["*"],  # Allow embedding in any iframe
+    },
+    "force_https": False
+}
+
 # Basic auth settings
 AUTH_USER_REGISTRATION = False
 AUTH_USER_REGISTRATION_ROLE = "Public"
+PUBLIC_ROLE_LIKE = "Admin"  # Ensure guest users have Gamma-level permissions
 
 # CSRF settings - Completely disable CSRF protection
 WTF_CSRF_ENABLED = False
@@ -381,11 +377,3 @@ ENABLE_TIME_ROTATE = True
 # Suppress common development warnings
 logging.getLogger('sqlalchemy_utils.types.encrypted').setLevel(logging.WARNING)
 logging.getLogger('root').setLevel(logging.ERROR)  # This will hide the LocalProxy warning
-
-# Only print config info if not in quiet mode
-if not os.getenv('SUPERSET_QUIET_MODE'):
-    print("✅ Simple Superset config loaded:")
-    print(f"   - URL prefix: {APPLICATION_ROOT}")
-    print(f"   - Database: {DATABASE_HOST}:{DATABASE_PORT}/{DATABASE_DB}")
-    print(f"   - Redis: {REDIS_HOST}:{REDIS_PORT}")
-    print(f"   - Ready for iframe embedding with /insights prefix!")
