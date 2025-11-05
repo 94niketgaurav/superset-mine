@@ -197,8 +197,19 @@ class AbstractEventLogger(ABC):
             try:
                 actual_user = g.get("user", None)
                 if actual_user is not None:
-                    db.session.add(actual_user)
-                    user_id = get_user_id()
+                    # Check if it's a LocalProxy and get the actual object
+                    from werkzeug.local import LocalProxy
+                    if isinstance(actual_user, LocalProxy):
+                        try:
+                            # Get the actual user object from the LocalProxy
+                            actual_user = actual_user._get_current_object()
+                        except RuntimeError:
+                            # LocalProxy not bound to a context, skip adding to session
+                            actual_user = None
+                    
+                    if actual_user is not None and hasattr(actual_user, 'id'):
+                        db.session.add(actual_user)
+                        user_id = get_user_id()
             except Exception as ex:
                 logging.warning("Failed to add user to db session: %s", ex)
                 user_id = None

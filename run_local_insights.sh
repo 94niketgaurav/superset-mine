@@ -209,7 +209,7 @@ else
     echo "This may take several minutes and show some warnings..."
     
     # Build with increased memory and ignore deck.gl warnings
-    export NODE_OPTIONS="--max_old_space_size=8192"
+    export NODE_OPTIONS="--max_old_space_size=16384"
     if npm run build; then
         echo "✅ Frontend build completed successfully"
     else
@@ -338,7 +338,7 @@ if [ "$DEV_MODE" = "true" ]; then
     echo "Starting frontend development server (React) on port 9000..."
     cd superset-frontend
     export SUPERSET_PORT=8088
-    export NODE_OPTIONS="--max_old_space_size=8192"
+    export NODE_OPTIONS="--max_old_space_size=16384"
     
     # Check if frontend build is working before starting dev server
     echo "Checking frontend dependencies..."
