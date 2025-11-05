@@ -274,7 +274,7 @@ JWT_ALGORITHM = "HS256"
 # CRITICAL: Set the correct base URL for guest token audience validation  
 # IMPORTANT: WEBDRIVER_BASEURL should be the INTERNAL container URL for JWT validation
 # But GUEST_TOKEN_JWT_AUDIENCE should be the EXTERNAL public URL that matches the token
-WEBDRIVER_BASEURL = os.getenv("WEBDRIVER_BASEURL", "http://superset:8088/")
+WEBDRIVER_BASEURL = os.getenv("WEBDRIVER_BASEURL", "http://insights:8088/")
 WEBDRIVER_BASEURL_USER_FRIENDLY = "https://insights.314ecorp.tech/insights"
 
 # Explicit guest token audience configuration - this should match the token's "aud" claim
