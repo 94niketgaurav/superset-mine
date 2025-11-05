@@ -42,7 +42,7 @@ echo -e "${GREEN}✅ All required files found${NC}"
 echo -e "${YELLOW}Building frontend with /insights URL prefix...${NC}"
 cd superset-frontend
 export ASSET_BASE_URL="/insights"
-export NODE_OPTIONS="--max_old_space_size=8192"
+export NODE_OPTIONS="--max_old_space_size=16384"
 
 # Install with legacy peer deps to resolve dependency conflicts
 echo -e "${YELLOW}Installing frontend dependencies (resolving peer dependency conflicts)...${NC}"

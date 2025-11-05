@@ -193,7 +193,8 @@ ENABLE_CORS = True
 allowed_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:8088,http://localhost:9000,https://insights.314ecorp.tech").split(",")
 CORS_OPTIONS = {
     'supports_credentials': True,
-    'allow_headers': ['X-CSRFToken', 'Content-Type', 'Authorization'],
+    'allow_headers': ['X-CSRFToken', 'Content-Type', 'Authorization', 'X-GuestToken'],
+    'expose_headers': ['X-GuestToken'],
     'resources': {'/api/*': {'origins': allowed_origins}, '/insights/*': {'origins': allowed_origins}}
 }
 
@@ -263,6 +264,10 @@ GLOBAL_ASYNC_QUERIES_JWT_SECRET = SECRET_KEY
 JWT_ACCESS_TOKEN_EXPIRES = 86400  # 24 Hours
 JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days
 
+# Additional JWT settings for guest tokens
+JWT_SECRET_KEY = SECRET_KEY
+JWT_ALGORITHM = "HS256"
+
 # Frontend configuration - ensure the frontend knows about URL prefix
 def bootstrap_overrides(bootstrap_data):
     """Add URL prefix information to bootstrap data"""
@@ -298,19 +303,24 @@ COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
 
 # Guest token configuration for iframe
 PUBLIC_ROLE_LIKE_GAMMA = True
-# GUEST_ROLE_NAME = "Public"
+GUEST_ROLE_NAME = "Gamma"
 GUEST_TOKEN_JWT_SECRET = SECRET_KEY
 GUEST_TOKEN_JWT_ALGO = "HS256"
 GUEST_TOKEN_HEADER_NAME = "X-GuestToken"
 GUEST_TOKEN_JWT_EXP_SECONDS = int(os.getenv("SUPERSET_GUEST_TOKEN_JWT_EXP_SECONDS", "86400"))
 
+# Enable guest token authentication
+ENABLE_GUEST_TOKEN = True
+
 # Basic auth settings
 AUTH_USER_REGISTRATION = False
 AUTH_USER_REGISTRATION_ROLE = "Public"
 
-# CSRF settings
-WTF_CSRF_ENABLED = True
+# CSRF settings - Completely disable CSRF protection
+WTF_CSRF_ENABLED = False
 WTF_CSRF_SSL_STRICT = False
+WTF_CSRF_TIME_LIMIT = None
+WTF_CSRF_METHODS = []
 
 # Session configuration to prevent stale user loading issues
 PERMANENT_SESSION_LIFETIME = 1800  # 30 minutes

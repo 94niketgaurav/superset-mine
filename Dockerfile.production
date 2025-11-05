@@ -43,7 +43,7 @@ RUN mkdir -p /app/superset/static/assets \
 COPY superset-frontend/package.json superset-frontend/package-lock.json ./
 
 # Install dependencies with proper Node.js memory settings
-ENV NODE_OPTIONS="--max_old_space_size=8192"
+ENV NODE_OPTIONS="--max_old_space_size=16384"
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 ENV PUPPETEER_SKIP_DOWNLOAD=true
 RUN npm ci --legacy-peer-deps --no-audit
