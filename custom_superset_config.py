@@ -1,6 +1,6 @@
 from superset.config import *
 import logging
-
+import os
 # Enable debug logging for URL routing
 logging.basicConfig(level=logging.DEBUG)
 
@@ -189,19 +189,22 @@ FEATURE_FLAGS = {
 
 # CORS for iframe embedding
 ENABLE_CORS = True
-# Simplified CORS for iframe embedding
-allowed_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:8088,http://localhost:9000,https://insights.314ecorp.tech").split(",")
+# Use the working CORS configuration from your old setup
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:8088,http://localhost:9000,https://insights.314ecorp.tech").split(",")
 CORS_OPTIONS = {
-    'supports_credentials': True,
-    'allow_headers': ['X-CSRFToken', 'Content-Type', 'Authorization', 'X-GuestToken'],
-    'expose_headers': ['X-GuestToken'],
-    'resources': {'/api/*': {'origins': allowed_origins}, '/insights/*': {'origins': allowed_origins}}
+    "allow_headers": "*",
+    "expose_headers": "*", 
+    "origins": ALLOWED_ORIGINS,
+    "supports_credentials": True,
+    "methods": ["GET", "POST", "OPTIONS", "PUT", "DELETE"],
+    "max_age": 6000,
 }
 
 # Security headers for iframe embedding - Allow framing from allowed origins
 HTTP_HEADERS = {
     'X-Content-Type-Options': 'nosniff',
     'X-XSS-Protection': '1; mode=block',
+    'X-Frame-Options': 'ALLOWALL',
 }
 
 # ========================
@@ -267,6 +270,22 @@ JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days
 # Additional JWT settings for guest tokens
 JWT_SECRET_KEY = SECRET_KEY
 JWT_ALGORITHM = "HS256"
+
+# CRITICAL: Set the correct base URL for guest token audience validation  
+# IMPORTANT: WEBDRIVER_BASEURL should be the INTERNAL container URL for JWT validation
+# But GUEST_TOKEN_JWT_AUDIENCE should be the EXTERNAL public URL that matches the token
+WEBDRIVER_BASEURL = os.getenv("WEBDRIVER_BASEURL", "http://superset:8088/")
+WEBDRIVER_BASEURL_USER_FRIENDLY = "https://insights.314ecorp.tech/insights"
+
+# Explicit guest token audience configuration - this should match the token's "aud" claim
+GUEST_TOKEN_JWT_AUDIENCE = "https://insights.314ecorp.tech/insights"
+
+# Debug: Print the actual values being used
+print(f"🔧 JWT Config Debug:")
+print(f"   - WEBDRIVER_BASEURL: {WEBDRIVER_BASEURL}")
+print(f"   - GUEST_TOKEN_JWT_AUDIENCE: {GUEST_TOKEN_JWT_AUDIENCE}")
+print(f"   - SECRET_KEY set: {bool(SECRET_KEY)}")
+print(f"   - GUEST_TOKEN_JWT_SECRET set: {bool(os.getenv('GUEST_TOKEN_JWT_SECRET') or SECRET_KEY)}")
 
 # Frontend configuration - ensure the frontend knows about URL prefix
 def bootstrap_overrides(bootstrap_data):
@@ -361,6 +380,7 @@ ENABLE_TIME_ROTATE = True
 
 # Suppress common development warnings
 logging.getLogger('sqlalchemy_utils.types.encrypted').setLevel(logging.WARNING)
+logging.getLogger('root').setLevel(logging.ERROR)  # This will hide the LocalProxy warning
 
 # Only print config info if not in quiet mode
 if not os.getenv('SUPERSET_QUIET_MODE'):
