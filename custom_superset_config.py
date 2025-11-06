@@ -46,7 +46,7 @@ WEBSERVER_PORT = 8088
 # KVRocks Redis cache configuration
 CACHE_CONFIG = {
     'CACHE_TYPE': 'RedisCache',
-    'CACHE_DEFAULT_TIMEOUT': 300,
+    'CACHE_DEFAULT_TIMEOUT': 86400,  # 24 hours (was 300 = 5 minutes)
     'CACHE_KEY_PREFIX': 'superset_',
     'CACHE_REDIS_HOST': os.getenv('REDIS_HOST', 'localhost'),
     'CACHE_REDIS_PORT': int(os.getenv('REDIS_PORT', '6379')),
@@ -64,7 +64,11 @@ if redis_db:
 
 # Additional cache configs for different cache types
 DATA_CACHE_CONFIG = CACHE_CONFIG.copy()
+DATA_CACHE_CONFIG['CACHE_DEFAULT_TIMEOUT'] = 86400  # 24 hours for data
+
 EXPLORE_FORM_DATA_CACHE_CONFIG = CACHE_CONFIG.copy()
+EXPLORE_FORM_DATA_CACHE_CONFIG['CACHE_DEFAULT_TIMEOUT'] = 86400  # 24 hours for form data
+
 FILTER_STATE_CACHE_CONFIG = CACHE_CONFIG.copy()
 
 # Frontend needs to know about the URL prefix
@@ -124,15 +128,35 @@ CACHE_CONFIG = {
 DATA_CACHE_CONFIG = CACHE_CONFIG
 
 # ========================
-# CHART DATA PERFORMANCE
+# CHART DATA PERFORMANCE - AGGRESSIVE CACHING
 # ========================
-# Increase chart data query timeouts and caching
-CHART_DATA_CACHE_TIMEOUT = 7200     # Chart data cache for 2 hours
-RESULTS_BACKEND_TIMEOUT = 600       # Results backend timeout (10 minutes)
+# Increase chart data query timeouts and caching for FAST iframe loads
+CHART_DATA_CACHE_TIMEOUT = 86400    # Chart data cache for 24 hours (was 2 hours)
+RESULTS_BACKEND_TIMEOUT = 2400      # Results backend timeout (40 minutes, was 10)
 EXPLORE_FORM_DATA_CACHE_CONFIG = {
     "CACHE_TYPE": "RedisCache", 
-    "CACHE_DEFAULT_TIMEOUT": 7200,   # Form data cache for 2 hours
+    "CACHE_DEFAULT_TIMEOUT": 86400,  # Form data cache for 24 hours (was 2 hours)
     "CACHE_KEY_PREFIX": "form_data_",
+    "CACHE_REDIS_HOST": REDIS_HOST,
+    "CACHE_REDIS_PORT": REDIS_PORT,
+    "CACHE_REDIS_DB": "1",
+}
+
+# Additional caching for faster dashboard loads
+THUMBNAIL_CACHE_CONFIG = {
+    "CACHE_TYPE": "RedisCache",
+    "CACHE_DEFAULT_TIMEOUT": 86400,  # 24 hours for thumbnails
+    "CACHE_KEY_PREFIX": "thumbnail_",
+    "CACHE_REDIS_HOST": REDIS_HOST,
+    "CACHE_REDIS_PORT": REDIS_PORT,
+    "CACHE_REDIS_DB": "1",
+}
+
+# Metadata cache for faster loads
+METADATA_CACHE_CONFIG = {
+    "CACHE_TYPE": "RedisCache",
+    "CACHE_DEFAULT_TIMEOUT": 86400,  # 24 hours for metadata
+    "CACHE_KEY_PREFIX": "metadata_",
     "CACHE_REDIS_HOST": REDIS_HOST,
     "CACHE_REDIS_PORT": REDIS_PORT,
     "CACHE_REDIS_DB": "1",
@@ -178,14 +202,26 @@ FEATURE_FLAGS = {
     "ENABLE_JAVASCRIPT_CONTROLS": True,
     "ALERT_REPORTS": True,  # Disable email alerts in iframe
     
-    # UI features (some disabled for cleaner iframe)
-    "DISABLE_SHARE_CHART": True,   # Hide share buttons
-    "DISABLE_EDIT_CHART": True,   # Allow editing for drill-to-detail
-    "THUMBNAILS": True,           # Disable to avoid database issues
-    "OMNIBAR": True,              # Disable global search in iframe
+    # UI features (disabled for cleaner embedded iframe)
+    "DISABLE_SHARE_CHART": True,   # Hide share buttons in embedded
+    "DISABLE_EDIT_CHART": True,    # Hide edit chart in embedded
+    "THUMBNAILS": True,            # Keep thumbnails for dashboard preview
+    "OMNIBAR": True,               # Keep omnibar for search
     
     # Disable analytics tracking that causes external redirects
     "SCARF_ANALYTICS": False,
+    
+    # SQL Lab features - fix autocomplete and query editor
+    "SQLLAB_BACKEND_PERSISTENCE": True,  # Enable query editor state persistence
+    "ENABLE_TEMPLATE_REMOVE_FILTERS": True,  # Template processing
+    
+    # Performance & Caching features for fast iframe loads
+    "DASHBOARD_CACHE_WARMUP": True,  # Pre-warm cache for faster loads
+    "DYNAMIC_PLUGINS": True,  # Enable dynamic plugin loading
+    "DASHBOARD_VIRTUALIZATION": True,  # Virtualize large dashboards
+    "PRESTO_EXPAND_DATA": False,  # Disable for better performance
+    "CACHE_IMPERSONATION": True,  # Cache impersonation for faster auth
+    "CACHE_QUERY_BY_USER": True,  # Cache queries per user for speed
 }
 
 # CORS for iframe embedding
@@ -219,6 +255,24 @@ DRILL_TO_DETAIL_LIMIT = 10000       # Maximum rows for drill-to-detail
 SUPERSET_WEBSERVER_TIMEOUT = 600    # Increased from 300 to 600 seconds (10 minutes)
 SQLLAB_TIMEOUT = 600                # Increased from 300 to 600 seconds
 SQLLAB_ASYNC_TIME_LIMIT_SEC = 600   # Increased from 300 to 600 seconds
+
+# ========================
+# SQL LAB CONFIGURATION
+# ========================
+# Fix "Unable to migrate query editor state" error
+SQLLAB_BACKEND_PERSISTENCE = True  # Enable backend persistence for SQL Lab
+SQLLAB_SAVE_WARNING_MESSAGE = None  # Disable save warning
+
+# SQL Lab query settings
+SQL_MAX_ROW = 100000  # Maximum rows to return
+SQLLAB_DEFAULT_DBID = None  # No default database
+DISPLAY_MAX_ROW = 10000  # Maximum rows to display
+
+# Query Search Limit - helps with autocomplete
+QUERY_SEARCH_LIMIT = 10000  # Increase from default
+
+# SQL Lab autocomplete settings
+SQLLAB_QUERY_COST_ESTIMATE_TIMEOUT = 10  # Timeout for cost estimates
 
 # Enable modal popups for drill-to-detail (works in iframe)
 ENABLE_JAVASCRIPT_CONTROLS = True
@@ -309,11 +363,18 @@ def bootstrap_overrides(bootstrap_data):
 COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
 
 # Guest token configuration for iframe
-GUEST_ROLE_NAME = "Admin"
+# CRITICAL: Must be "Gamma" or "Public", NOT "Admin"!
+# "Admin" role causes "embedded authentication" errors
+# NOTE: Gamma role needs "can_explore" and "can_samples" permissions for drill-to-detail
+GUEST_ROLE_NAME = "Gamma"
 GUEST_TOKEN_JWT_SECRET = SECRET_KEY
 GUEST_TOKEN_JWT_ALGO = "HS256"
 GUEST_TOKEN_HEADER_NAME = "X-GuestToken"
 GUEST_TOKEN_JWT_EXP_SECONDS = int(os.getenv("SUPERSET_GUEST_TOKEN_JWT_EXP_SECONDS", "86400"))
+
+# Enable guest users to have drill-to-detail permissions
+# This ensures Gamma role has necessary permissions for drill functionality
+ENABLE_DRILL_TO_DETAIL_FOR_GUESTS = True
 
 # Enable guest token authentication
 ENABLE_GUEST_TOKEN = True
@@ -329,7 +390,7 @@ TALISMAN_CONFIG = {
 # Basic auth settings
 AUTH_USER_REGISTRATION = False
 AUTH_USER_REGISTRATION_ROLE = "Public"
-PUBLIC_ROLE_LIKE = "Admin"  # Ensure guest users have Gamma-level permissions
+PUBLIC_ROLE_LIKE = "Gamma"  # Ensure guest users have Gamma-level permissions
 
 # CSRF settings - Completely disable CSRF protection
 WTF_CSRF_ENABLED = False
@@ -338,7 +399,8 @@ WTF_CSRF_TIME_LIMIT = None
 WTF_CSRF_METHODS = []
 
 # Session configuration to prevent stale user loading issues
-PERMANENT_SESSION_LIFETIME = 1800  # 30 minutes
+# INCREASED: From 30 minutes to 8 hours for longer sessions
+PERMANENT_SESSION_LIFETIME = 28800  # 8 hours (was 1800 = 30 minutes)
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SECURE = False  # Set to True in production with HTTPS
 SESSION_COOKIE_SAMESITE = 'Lax'
