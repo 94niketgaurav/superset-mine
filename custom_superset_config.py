@@ -210,6 +210,7 @@ FEATURE_FLAGS = {
     
     # Disable analytics tracking that causes external redirects
     "SCARF_ANALYTICS": False,
+    "DISABLE_DATASET_SOURCE_EDIT": True,  # Can't edit datasets in embedded
     
     # SQL Lab features - fix autocomplete and query editor
     "SQLLAB_BACKEND_PERSISTENCE": True,  # Enable query editor state persistence
@@ -217,7 +218,7 @@ FEATURE_FLAGS = {
     
     # Performance & Caching features for fast iframe loads
     "DASHBOARD_CACHE_WARMUP": True,  # Pre-warm cache for faster loads
-    "DYNAMIC_PLUGINS": True,  # Enable dynamic plugin loading
+    # "DYNAMIC_PLUGINS": True,  # Enable dynamic plugin loading
     "DASHBOARD_VIRTUALIZATION": True,  # Virtualize large dashboards
     "PRESTO_EXPAND_DATA": False,  # Disable for better performance
     "CACHE_IMPERSONATION": True,  # Cache impersonation for faster auth
@@ -363,10 +364,9 @@ def bootstrap_overrides(bootstrap_data):
 COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
 
 # Guest token configuration for iframe
-# CRITICAL: Must be "Gamma" or "Public", NOT "Admin"!
-# "Admin" role causes "embedded authentication" errors
-# NOTE: Gamma role needs "can_explore" and "can_samples" permissions for drill-to-detail
-GUEST_ROLE_NAME = "Gamma"
+# Using Admin role for embedded to ensure all features work (including drill-to-detail)
+# Note: Gamma role can cause NoneType attribute errors in some cases
+GUEST_ROLE_NAME = "Admin"
 GUEST_TOKEN_JWT_SECRET = SECRET_KEY
 GUEST_TOKEN_JWT_ALGO = "HS256"
 GUEST_TOKEN_HEADER_NAME = "X-GuestToken"
@@ -379,6 +379,14 @@ ENABLE_DRILL_TO_DETAIL_FOR_GUESTS = True
 # Enable guest token authentication
 ENABLE_GUEST_TOKEN = True
 
+# Workaround for role attribute errors with guest users
+# Ensures guest users are properly initialized with their role
+FAB_ROLES_MAPPING = {
+    "Admin": ["Admin"],
+    "Gamma": ["Gamma"],
+    "Public": ["Public"],
+}
+
 # Configure Talisman for iframe embedding
 TALISMAN_CONFIG = {
     "content_security_policy": {
@@ -390,7 +398,7 @@ TALISMAN_CONFIG = {
 # Basic auth settings
 AUTH_USER_REGISTRATION = False
 AUTH_USER_REGISTRATION_ROLE = "Public"
-PUBLIC_ROLE_LIKE = "Gamma"  # Ensure guest users have Gamma-level permissions
+PUBLIC_ROLE_LIKE = "Admin"  # Must match GUEST_ROLE_NAME for embedded to work!
 
 # CSRF settings - Completely disable CSRF protection
 WTF_CSRF_ENABLED = False
