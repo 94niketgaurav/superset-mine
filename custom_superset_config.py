@@ -70,6 +70,14 @@ EXPLORE_FORM_DATA_CACHE_CONFIG = CACHE_CONFIG.copy()
 EXPLORE_FORM_DATA_CACHE_CONFIG['CACHE_DEFAULT_TIMEOUT'] = 86400  # 24 hours for form data
 
 FILTER_STATE_CACHE_CONFIG = CACHE_CONFIG.copy()
+FILTER_STATE_CACHE_CONFIG['CACHE_DEFAULT_TIMEOUT'] = 86400  # 24 hours for filter state
+
+# ========================
+# NATIVE FILTERS OPTIMIZATION
+# ========================
+# Speed up filter loading with aggressive caching
+NATIVE_FILTER_DEFAULT_ROW_LIMIT = 1000  # Limit filter value options
+DASHBOARD_NATIVE_FILTERS_SET_OVERFLOW_TO_SCROLLBAR = True  # Better UX for many filters
 
 # Frontend needs to know about the URL prefix
 SUPERSET_WEBSERVER_ADDRESS = "0.0.0.0"
@@ -379,13 +387,6 @@ ENABLE_DRILL_TO_DETAIL_FOR_GUESTS = True
 # Enable guest token authentication
 ENABLE_GUEST_TOKEN = True
 
-# Workaround for role attribute errors with guest users
-# Ensures guest users are properly initialized with their role
-FAB_ROLES_MAPPING = {
-    "Admin": ["Admin"],
-    "Gamma": ["Gamma"],
-    "Public": ["Public"],
-}
 
 # Configure Talisman for iframe embedding
 TALISMAN_CONFIG = {
