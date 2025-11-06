@@ -61,9 +61,9 @@ const EmbeddedRoute = () => (
     </RootContextProviders>
   </Suspense>
 );
-
+export const BASENAME = '/insights';
 const EmbeddedApp = () => (
-  <Router>
+  <Router basename={BASENAME}>
     {/* todo (embedded) remove this line after uuids are deployed */}
     <Route path="/dashboard/:idOrSlug/embedded/" component={EmbeddedRoute} />
     <Route path="/embedded/:uuid/" component={EmbeddedRoute} />
