@@ -15,18 +15,21 @@ except ImportError:
     from werkzeug.middleware.shared_data import SharedDataMiddleware
 
 def simple_app(environ, start_response):
-    """Simple app for root path - redirects all Superset requests to /insights"""
+    """Simple app for root path - redirects ALL Superset requests to /insights"""
     path = environ.get('PATH_INFO', '')
     method = environ.get('REQUEST_METHOD', 'GET')
     
     # List of paths that should be redirected to /insights
+    # IMPORTANT: Include /static/ for assets!
     superset_paths = [
         '/static/', '/api/', '/users/', '/roles/', '/logmodelview/', 
         '/rowlevelsecurity/', '/superset/', '/dashboard/', '/explore/', 
         '/login', '/logout', '/sqllab/', '/tableschemamodelview/', 
         '/datasourcemodelview/', '/databaseview/', '/chartmodelview/',
         '/dashboardmodelview/', '/savedqueryview/', '/csstemplatemodelview/',
-        '/datasource/'  # Add datasource endpoint for drill-to-detail samples
+        '/datasource/', '/embedded/', '/health', '/healthcheck', '/ping',
+        '/lang/', '/menu/', '/favstar/', '/welcome/', '/profile/',
+        '/appbuilder/'  # Flask-AppBuilder static assets
     ]
     
     # Check if this path should be redirected
@@ -37,6 +40,9 @@ def simple_app(environ, start_response):
         query_string = environ.get('QUERY_STRING', '')
         if query_string:
             new_location += '?' + query_string
+        
+        # Log the redirect for debugging Cloudflare issues
+        print(f'📍 Redirecting: {path} → {new_location}')
         
         # For POST/PUT/PATCH requests, use 307 to preserve method
         if method in ['POST', 'PUT', 'PATCH', 'DELETE']:
@@ -75,7 +81,8 @@ except ImportError as e:
 # Static URL path is configured in config file - don't override here
 
 # Configure Flask to work properly behind reverse proxy
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+# CRITICAL: Also handle X-Forwarded-Prefix for Cloudflare/proxy that strips /insights
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
 # APPLICATION_ROOT is already set in custom_superset_config.py
 # No need to override here as it would conflict
@@ -95,50 +102,72 @@ if os.path.exists('superset/static'):
 if static_files:
     app = SharedDataMiddleware(app, static_files, cache=True, cache_timeout=3600)
 
-# Custom WSGI middleware that fixes redirect URLs to include /insights prefix
+# Custom WSGI middleware that ENSURES /insights prefix is ALWAYS preserved
 class InsightsRedirectMiddleware:
     def __init__(self, app):
         self.app = app
     
     def __call__(self, environ, start_response):
         def custom_start_response(status, response_headers, exc_info=None):
-            # Fix redirect headers to include /insights prefix
+            # Fix ALL redirect headers to ALWAYS include /insights prefix
             new_headers = []
             for header_name, header_value in response_headers:
                 if header_name.lower() == 'location':
-                    # Handle different types of URLs more carefully
+                    original_value = header_value
+                    
+                    # Handle full URLs (http://... or https://...)
                     if header_value.startswith('http://') or header_value.startswith('https://'):
-                        # Full URLs - check for localhost and add prefix if needed
-                        if '://localhost:8088/' in header_value or '://127.0.0.1:8088/' in header_value:
-                            if '/insights/' not in header_value:
-                                header_value = header_value.replace('://localhost:8088/', '://localhost:8088/insights/')
-                                header_value = header_value.replace('://127.0.0.1:8088/', '://127.0.0.1:8088/insights/')
-                            # Fix double prefix in full URLs
-                            header_value = header_value.replace('/insights/insights/', '/insights/')
+                        # If it's a full URL without /insights, add it
+                        if '/insights/' not in header_value and '/insights?' not in header_value and not header_value.endswith('/insights'):
+                            # Find the domain part and path part
+                            parts = header_value.split('/', 3)  # ['http:', '', 'domain:port', 'path']
+                            if len(parts) >= 4:
+                                # Reconstruct with /insights prefix
+                                header_value = '/'.join(parts[:3]) + '/insights/' + parts[3]
+                            elif len(parts) == 3:
+                                # Just domain, no path - add /insights
+                                header_value = header_value.rstrip('/') + '/insights/'
+                        # Fix double prefix
+                        header_value = header_value.replace('/insights/insights/', '/insights/')
+                    
+                    # Handle relative URLs (starting with /)
                     elif header_value.startswith('/'):
-                        # Relative URLs - be more selective about when to add prefix
-                        if not header_value.startswith('/insights') and not header_value.startswith('/api/') and not header_value.startswith('/static/'):
-                            # Only add prefix to Superset application paths
-                            if any(path in header_value for path in ['/superset/', '/dashboard/', '/explore/', '/login', '/logout']):
-                                header_value = '/insights' + header_value
-                        # Fix any double prefix issues
-                        elif header_value.startswith('/insights/insights'):
-                            header_value = header_value.replace('/insights/insights', '/insights', 1)
+                        # ALWAYS ensure /insights prefix for relative URLs
+                        if not header_value.startswith('/insights'):
+                            # Add /insights prefix
+                            header_value = '/insights' + header_value
+                        # Fix double prefix
+                        header_value = header_value.replace('/insights/insights/', '/insights/')
+                    
+                    # Log ALL redirects for debugging Cloudflare issue
+                    if original_value != header_value:
+                        print(f'🔧 FIXED redirect: {original_value} → {header_value}')
+                    else:
+                        print(f'✅ Redirect OK: {header_value}')
+                    
                 new_headers.append((header_name, header_value))
             return start_response(status, new_headers, exc_info)
         
-        # Critical: Set SCRIPT_NAME for Flask URL generation
-        # PATH_INFO already has /insights stripped by DispatcherMiddleware
-        environ['SCRIPT_NAME'] = ''
+        # CRITICAL: Force SCRIPT_NAME to /insights so Flask knows the prefix
+        # This is the key fix for Cloudflare routing issues
+        environ['SCRIPT_NAME'] = '/insights'
+        environ['PATH_INFO'] = environ.get('PATH_INFO', '/')
+        
+        # If PATH_INFO starts with /insights, strip it (DispatcherMiddleware already handled it)
+        if environ['PATH_INFO'].startswith('/insights'):
+            environ['PATH_INFO'] = environ['PATH_INFO'][9:]  # Remove '/insights'
+            if not environ['PATH_INFO']:
+                environ['PATH_INFO'] = '/'
         
         # Ensure HTTP_HOST is set for proper URL generation
         if not environ.get('HTTP_HOST'):
-            environ['HTTP_HOST'] = 'localhost:8088'
+            environ['HTTP_HOST'] = environ.get('HTTP_X_FORWARDED_HOST', 'localhost:8088')
         
         return self.app(environ, custom_start_response)
 
-# Skip custom redirect middleware since Flask APPLICATION_ROOT handles URL generation
-# app = InsightsRedirectMiddleware(app)
+# ENABLE the redirect middleware to fix Cloudflare routing issues
+# This ensures /insights prefix is ALWAYS preserved in redirects
+app = InsightsRedirectMiddleware(app)
 
 # Simple root app without redirect middleware to avoid 307 redirects
 

@@ -6,26 +6,35 @@ logging.basicConfig(level=logging.DEBUG)
 
 # Flask app initialization hook for request logging
 def FLASK_APP_MUTATOR(app):
-    """Mutator function to add request logging to Flask app"""
-    # @app.before_request
-    # def log_request():
-    #     from flask import request
-    #     print(f'🔍 Flask request: {request.method} {request.path} -> Full URL: {request.url}')
-    #     print(f'   - Request headers: Host={request.headers.get("Host")}, X-Forwarded-Host={request.headers.get("X-Forwarded-Host")}')
-    #     print(f'   - Flask url_root: {request.url_root}, base_url: {request.base_url}')
-    #     print(f'   - SCRIPT_NAME: {request.environ.get("SCRIPT_NAME", "")}, PATH_INFO: {request.environ.get("PATH_INFO", "")}')
+    """Mutator function to add request logging and URL fixing"""
     
     @app.after_request
-    def log_response(response):
+    def fix_redirects_preserve_insights(response):
+        """Ensure ALL redirects preserve /insights prefix"""
         from flask import request
-        if response.status_code in [301, 302, 307, 308]:
+        
+        if response.status_code in [301, 302, 303, 307, 308]:
             location = response.headers.get('Location', '')
-            # print(f'🔄 REDIRECT DETECTED: {response.status_code} to {location}')
-            # print(f'   - Original request: {request.method} {request.path}')
-            print(f'Full original URL: {request.url}')
+            original_location = location
+            
+            # Fix relative URLs that are missing /insights
+            if location.startswith('/') and not location.startswith('/insights'):
+                # Add /insights prefix
+                location = '/insights' + location
+                response.headers['Location'] = location
+                print(f'🔧 Fixed redirect: {original_location} → {location}')
+            
+            # Fix double prefix
             if '/insights/insights/' in location:
-                print(f'   - ❌ DOUBLE PREFIX DETECTED in redirect location!')
+                location = location.replace('/insights/insights/', '/insights/')
+                response.headers['Location'] = location
+                print(f'🔧 Fixed double prefix: {original_location} → {location}')
+            
+            # Log the final URL
+            print(f'📍 Redirect: {response.status_code} → {location}')
+        
         return response
+    
     return app
 
 # Flask needs to know it's under /insights for proper URL generation
