@@ -103,9 +103,29 @@ class SqlExecutionResultsCommand(BaseCommand):
     ) -> dict[str, Any]:
         """Runs arbitrary sql and returns data as json"""
         self.validate()
-        payload = utils.zlib_decompress(
-            self._blob, decode=not results_backend_use_msgpack
-        )
+        
+        try:
+            payload = utils.zlib_decompress(
+                self._blob, decode=not results_backend_use_msgpack
+            )
+        except Exception as ex:
+            logger.error(
+                f"Failed to decompress results: key={self._key}, "
+                f"error={type(ex).__name__}: {str(ex)}",
+                exc_info=True
+            )
+            raise SupersetErrorException(
+                SupersetError(
+                    message=__(
+                        "Data could not be decompressed from the results backend. "
+                        "You need to re-run the original query."
+                    ),
+                    error_type=SupersetErrorType.RESULTS_BACKEND_ERROR,
+                    level=ErrorLevel.ERROR,
+                ),
+                status=500,
+            ) from ex
+        
         try:
             obj = _deserialize_results_payload(
                 payload, self._query, cast(bool, results_backend_use_msgpack)
@@ -123,8 +143,34 @@ class SqlExecutionResultsCommand(BaseCommand):
                 ),
                 status=404,
             ) from ex
+        except Exception as ex:
+            logger.error(
+                f"Unexpected error deserializing results: key={self._key}, "
+                f"error={type(ex).__name__}: {str(ex)}",
+                exc_info=True
+            )
+            raise SupersetErrorException(
+                SupersetError(
+                    message=__(
+                        "An unexpected error occurred while deserializing results. "
+                        "You need to re-run the original query."
+                    ),
+                    error_type=SupersetErrorType.RESULTS_BACKEND_ERROR,
+                    level=ErrorLevel.ERROR,
+                ),
+                status=500,
+            ) from ex
 
-        if self._rows:
-            obj = apply_display_max_row_configuration_if_require(obj, self._rows)
+        try:
+            if self._rows:
+                obj = apply_display_max_row_configuration_if_require(obj, self._rows)
+        except Exception as ex:
+            logger.error(
+                f"Failed to apply row limit: key={self._key}, rows={self._rows}, "
+                f"error={type(ex).__name__}: {str(ex)}",
+                exc_info=True
+            )
+            # Don't fail the request if row limiting fails, just return full results
+            logger.warning(f"Returning full results without row limit due to error")
 
         return obj

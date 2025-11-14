@@ -183,6 +183,8 @@ class AsyncQueryManager:
                     algorithm="HS256",
                 )
 
+                # Set cookie with path="/" to make it accessible to WebSocket connections
+                # This ensures the cookie is available for WebSocket upgrade requests
                 response.set_cookie(
                     self._jwt_cookie_name,
                     value=token,
@@ -190,6 +192,11 @@ class AsyncQueryManager:
                     secure=self._jwt_cookie_secure,
                     domain=self._jwt_cookie_domain,
                     samesite=self._jwt_cookie_samesite,
+                    path="/",  # CRITICAL: Set path to "/" so cookie is available for WebSocket
+                )
+                logger.debug(
+                    f"Set async-token cookie: name={self._jwt_cookie_name}, "
+                    f"path=/, domain={self._jwt_cookie_domain}, secure={self._jwt_cookie_secure}"
                 )
 
             return response

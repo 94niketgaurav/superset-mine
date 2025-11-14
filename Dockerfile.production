@@ -54,7 +54,8 @@ COPY superset-frontend/ ./
 
 # Build frontend with insights URL prefix
 ENV ASSET_BASE_URL="/insights"
-RUN npm run build
+# CRITICAL: Explicitly set ASSET_BASE_URL in RUN command to ensure /insights prefix
+RUN export ASSET_BASE_URL="/insights" && npm run build
 
 # Copy translation files if needed
 COPY superset/translations /app/superset/translations

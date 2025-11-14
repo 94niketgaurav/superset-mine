@@ -41,6 +41,7 @@ from sqlalchemy.orm import relationship, subqueryload
 from sqlalchemy.orm.mapper import Mapper
 from sqlalchemy.sql.elements import BinaryExpression
 
+from flask import url_for
 from superset import app, db, is_feature_enabled, security_manager
 from superset.connectors.sqla.models import BaseDatasource, SqlaTable
 from superset.daos.datasource import DatasourceDAO
@@ -235,7 +236,25 @@ class Dashboard(AuditMixinNullable, ImportExportMixin, Model):
         if the dashboard has changed
         """
         if digest := self.digest:
-            return f"/api/v1/dashboard/{self.id}/thumbnail/{digest}/"
+            # Use url_for to ensure /insights prefix is included
+            try:
+                from flask import has_request_context
+                if has_request_context():
+                    generated_url = url_for(
+                        "DashboardRestApi.thumbnail",
+                        pk=self.id,
+                        digest=digest,
+                    )
+                    # Ensure /insights prefix is present (url_for should include it via APPLICATION_ROOT)
+                    if not generated_url.startswith('/insights'):
+                        # If url_for didn't include prefix, add it manually
+                        generated_url = f"/insights{generated_url}"
+                    return generated_url
+            except Exception:
+                # Fallback: manually construct URL with /insights prefix
+                pass
+            # Fallback: return path with /insights prefix to avoid redirects
+            return f"/insights/api/v1/dashboard/{self.id}/thumbnail/{digest}/"
 
         return None
 

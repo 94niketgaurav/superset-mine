@@ -21,6 +21,7 @@ from typing import Any, TYPE_CHECKING
 from urllib import parse
 
 import sqlalchemy as sqla
+from flask import url_for
 from flask_appbuilder import Model
 from flask_appbuilder.models.decorators import renders
 from markupsafe import escape, Markup
@@ -254,10 +255,28 @@ class Slice(  # pylint: disable=too-many-public-methods
     def thumbnail_url(self) -> str | None:
         """
         Returns a thumbnail URL with a HEX digest. We want to avoid browser cache
-        if the dashboard has changed
+        if the chart has changed
         """
         if digest := self.digest:
-            return f"/api/v1/chart/{self.id}/thumbnail/{digest}/"
+            # Use url_for to ensure /insights prefix is included
+            try:
+                from flask import has_request_context
+                if has_request_context():
+                    generated_url = url_for(
+                        "ChartRestApi.thumbnail",
+                        pk=self.id,
+                        digest=digest,
+                    )
+                    # Ensure /insights prefix is present (url_for should include it via APPLICATION_ROOT)
+                    if not generated_url.startswith('/insights'):
+                        # If url_for didn't include prefix, add it manually
+                        generated_url = f"/insights{generated_url}"
+                    return generated_url
+            except Exception:
+                # Fallback: manually construct URL with /insights prefix
+                pass
+            # Fallback: return path with /insights prefix to avoid redirects
+            return f"/insights/api/v1/chart/{self.id}/thumbnail/{digest}/"
 
         return None
 

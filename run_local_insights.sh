@@ -192,24 +192,37 @@ unset NODE_TLS_REJECT_UNAUTHORIZED
 echo "🔒 Skipping audit fix to avoid dependency conflicts..."
 
 # Ask user for development mode preference
-echo ""
-echo "Choose your setup mode:"
-echo "1) Production Mode  - Built frontend assets, single server (faster startup)"
-echo "2) Development Mode - Live reload, dual servers (better for development)"
-echo ""
-echo -n "Select mode (1 or 2) [default: 2]: "
-read -r MODE_CHOICE
-MODE_CHOICE=${MODE_CHOICE:-2}
+#echo ""
+#echo "Choose your setup mode:"
+#echo "1) Production Mode  - Built frontend assets, single server (faster startup)"
+#echo "2) Development Mode - Live reload, dual servers (better for development)"
+#echo ""
+#echo -n "Select mode (1 or 2) [default: 2]: "
+#read -r MODE_CHOICE
+#MODE_CHOICE=${MODE_CHOICE:-2}
 
-if [ "$MODE_CHOICE" = "2" ]; then
-    echo "🔧 Setting up for development mode (live reload)..."
-    DEV_MODE=true
-else
+#if [ "$MODE_CHOICE" = "2" ]; then
+#    echo "🔧 Setting up for development mode (live reload)..."
+#    DEV_MODE=true
+#else
     echo "🔧 Building frontend assets for production mode..."
     echo "This may take several minutes and show some warnings..."
     
+    # CRITICAL: Clean old build to ensure fresh build with /insights prefix
+    echo "🧹 Cleaning previous build to ensure fresh build with /insights prefix..."
+    # We're in superset-frontend directory, so path is ../superset/static/assets
+    if [ -d "../superset/static/assets" ]; then
+        echo "   Removing old .js, .css, and .chunk.js files..."
+        find ../superset/static/assets -maxdepth 1 -type f \( -name "*.js" -o -name "*.css" -o -name "*.chunk.js" \) -delete 2>/dev/null || true
+        echo "   Old build files cleaned"
+    fi
+    
     # Build with increased memory and ignore deck.gl warnings
+    # CRITICAL: Set ASSET_BASE_URL to ensure /insights prefix in all asset URLs
     export NODE_OPTIONS="--max_old_space_size=16384"
+    export ASSET_BASE_URL="/insights"
+    echo "🔧 Building with ASSET_BASE_URL=/insights to ensure correct asset paths..."
+    echo "   All chunk URLs will include /insights prefix"
     if npm run build; then
         echo "✅ Frontend build completed successfully"
     else
@@ -222,7 +235,7 @@ else
     if [ "$DEV_MODE" != "true" ]; then
         DEV_MODE=false
     fi
-fi
+#fi
 
 cd ..
 
@@ -286,13 +299,6 @@ echo "⚠️  Skipping full initialization due to encryption issues"
 echo "   Using minimal setup approach instead..."
 echo ""
 
-## Create default roles and permissions
-#echo "🔐 Setting up admin user..."
-#if ! superset fab create-admin --username admin --firstname Admin --lastname Admin --email admin@example.com --password admin 2>/dev/null; then
-#    echo "⚠️  Admin user creation failed (may already exist or due to encryption issues)"
-#    echo "   Continuing with server startup - you may need to create user manually later"
-#fi
-
 echo ""
 echo "🎉 Setup complete!"
 echo ""
@@ -303,28 +309,321 @@ echo ""
 # Function to handle cleanup
 cleanup() {
     echo ""
-    echo "🛑 Shutting down all servers..."
+    echo "🛑 Shutting down all servers and workers..."
+    # Kill all background jobs
     kill "$(jobs -p)" 2>/dev/null || true
+    # Also kill any celery processes
+    pkill -f "celery.*worker" 2>/dev/null || true
+    pkill -f "celery.*beat" 2>/dev/null || true
+    # Kill WebSocket server
+    pkill -f "superset-websocket" 2>/dev/null || true
+    pkill -f "node.*dist/index.js" 2>/dev/null || true
     exit 0
 }
 
 # Set up signal handlers
 trap cleanup SIGINT SIGTERM
 
+# Initialize Celery and WebSocket PIDs (global scope)
+CELERY_WORKER_PID=""
+CELERY_BEAT_PID=""
+WEBSOCKET_PID=""
+
+# Function to start Celery workers
+start_celery_workers() {
+    echo ""
+    echo "🌾 Starting Celery workers for async queries..."
+    
+    # Check if Redis is accessible
+    if ! python -c "import redis; import os; r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', '6379'))); r.ping()" 2>/dev/null; then
+        echo "⚠️  Warning: Cannot connect to Redis. Celery workers may not work properly."
+        echo "   Make sure Redis is running: redis-server"
+        echo "   Continuing anyway..."
+    fi
+    
+    # Start Celery worker
+    echo "Starting Celery worker (4 concurrent tasks)..."
+    if celery --app=superset.tasks.celery_app:app worker \
+        --pool=prefork \
+        -O fair \
+        -c 4 \
+        --loglevel=info \
+        --logfile=celery_worker.log \
+        --detach 2>/dev/null; then
+        echo "✅ Celery worker started in detached mode"
+        # Try to get PID from log or process
+        sleep 1
+        CELERY_WORKER_PID=$(pgrep -f "celery.*worker" | head -1) || CELERY_WORKER_PID=""
+    else
+        # Fallback to background process
+        celery --app=superset.tasks.celery_app:app worker \
+            --pool=prefork \
+            -O fair \
+            -c 4 \
+            --loglevel=info > celery_worker.log 2>&1 &
+        CELERY_WORKER_PID=$!
+    fi
+    
+    # Start Celery Beat for scheduled tasks (reports, alerts, etc.)
+    echo "Starting Celery Beat for scheduled tasks..."
+    if celery --app=superset.tasks.celery_app:app beat \
+        --loglevel=info \
+        --logfile=celery_beat.log \
+        --detach 2>/dev/null; then
+        echo "✅ Celery Beat started in detached mode"
+        sleep 1
+        CELERY_BEAT_PID=$(pgrep -f "celery.*beat" | head -1) || CELERY_BEAT_PID=""
+    else
+        # Fallback to background process
+        celery --app=superset.tasks.celery_app:app beat \
+            --loglevel=info > celery_beat.log 2>&1 &
+        CELERY_BEAT_PID=$!
+    fi
+    
+    sleep 2  # Give workers time to start
+    
+    # Check if workers started successfully
+    if [ -n "$CELERY_WORKER_PID" ] && ps -p $CELERY_WORKER_PID > /dev/null 2>&1 || pgrep -f "celery.*worker" > /dev/null; then
+        echo "✅ Celery worker started successfully (PID: ${CELERY_WORKER_PID:-$(pgrep -f 'celery.*worker' | head -1)})"
+    else
+        echo "⚠️  Warning: Celery worker may not have started. Check logs: celery_worker.log"
+    fi
+    
+    if [ -n "$CELERY_BEAT_PID" ] && ps -p $CELERY_BEAT_PID > /dev/null 2>&1 || pgrep -f "celery.*beat" > /dev/null; then
+        echo "✅ Celery Beat started successfully (PID: ${CELERY_BEAT_PID:-$(pgrep -f 'celery.*beat' | head -1)})"
+    else
+        echo "⚠️  Warning: Celery Beat may not have started. Check logs: celery_beat.log"
+    fi
+    
+    echo ""
+}
+
+# Function to start WebSocket server
+start_websocket_server() {
+    echo ""
+    echo "🔌 Starting WebSocket server for async queries..."
+    
+    # Check if superset-websocket directory exists
+    if [ ! -d "superset-websocket" ]; then
+        echo "⚠️  Warning: superset-websocket directory not found. Skipping WebSocket server."
+        echo "   WebSocket features will fall back to HTTP polling."
+        return
+    fi
+    
+    cd superset-websocket
+    
+    # Check if node_modules exists
+    if [ ! -d "node_modules" ]; then
+        echo "Installing WebSocket server dependencies..."
+        npm install --no-audit 2>/dev/null || {
+            echo "⚠️  Warning: Failed to install WebSocket dependencies. Skipping WebSocket server."
+            cd ..
+            return
+        }
+    fi
+    
+    # Always build the TypeScript code to ensure it's up to date
+    # Build in all cases to ensure consistency
+    NEEDS_BUILD=true
+    FORCE_REBUILD="${FORCE_REBUILD_WEBSOCKET:-false}"
+    
+    # Always build if explicitly forced
+    if [ "$FORCE_REBUILD" = "true" ]; then
+        NEEDS_BUILD=true
+        echo "🔨 Force rebuilding WebSocket server..."
+    # Always build in development mode
+    elif [ "$DEV_MODE" = "true" ]; then
+        NEEDS_BUILD=true
+        echo "🔨 Building WebSocket server (development mode - always rebuild)..."
+    # In production mode, check if build exists and is valid
+    elif [ ! -d "dist" ] || [ ! -f "dist/index.js" ]; then
+        NEEDS_BUILD=true
+        echo "🔨 Building WebSocket server (dist/index.js not found)..."
+    else
+        # Check if any TypeScript source file is newer than the build
+        LATEST_SOURCE=$(find src -name "*.ts" -type f -exec stat -f "%m" {} \; 2>/dev/null | sort -n | tail -1)
+        BUILD_TIME=$(stat -f "%m" dist/index.js 2>/dev/null || echo "0")
+        if [ -n "$LATEST_SOURCE" ] && [ -n "$BUILD_TIME" ] && [ "$LATEST_SOURCE" -gt "$BUILD_TIME" ] 2>/dev/null; then
+            NEEDS_BUILD=true
+            echo "🔨 Building WebSocket server (source files are newer than build)..."
+        else
+            # Even if build exists, verify it's valid by checking if it's a valid JavaScript file
+            if ! head -1 dist/index.js 2>/dev/null | grep -q "use strict\|function\|const\|var\|let\|import\|export" 2>/dev/null; then
+                NEEDS_BUILD=true
+                echo "🔨 Building WebSocket server (existing build appears invalid)..."
+            else
+                echo "✅ WebSocket server build exists and appears valid"
+            fi
+        fi
+    fi
+    
+    if [ "$NEEDS_BUILD" = "true" ]; then
+        echo "🔨 Building WebSocket server TypeScript code..."
+        # Check if TypeScript is available
+        if ! command -v tsc &> /dev/null && ! npm list -g typescript &> /dev/null && ! npm list typescript &> /dev/null; then
+            echo "⚠️  Warning: TypeScript not found. Installing as dev dependency..."
+            npm install --save-dev typescript 2>/dev/null || echo "⚠️  TypeScript install failed, continuing..."
+        fi
+        
+        # Clean previous build to ensure fresh build
+        if [ -d "dist" ]; then
+            echo "🧹 Cleaning previous build..."
+            rm -rf dist
+        fi
+        
+        if npm run build 2>&1; then
+            echo "✅ WebSocket server built successfully"
+            # Verify the build was created
+            if [ ! -f "dist/index.js" ]; then
+                echo "❌ Error: Build command succeeded but dist/index.js not found"
+                echo "   This may indicate a build configuration issue"
+                cd ..
+                return
+            fi
+        else
+            echo "❌ Error: Failed to build WebSocket server"
+            echo "   Attempting to use existing build if available..."
+            if [ ! -f "dist/index.js" ]; then
+                echo "❌ Error: No build found and build failed. Skipping WebSocket server."
+                echo "   You can try: cd superset-websocket && npm install && npm run build"
+                cd ..
+                return
+            else
+                echo "⚠️  Warning: Using existing build despite build failure"
+            fi
+        fi
+    else
+        # Even if we're not rebuilding, verify the build exists
+        if [ ! -f "dist/index.js" ]; then
+            echo "⚠️  Warning: Build check said up-to-date but dist/index.js not found. Building now..."
+            NEEDS_BUILD=true
+            if npm run build 2>&1; then
+                echo "✅ WebSocket server built successfully"
+            else
+                echo "❌ Error: Build failed. Skipping WebSocket server."
+                cd ..
+                return
+            fi
+        else
+            echo "✅ WebSocket server build is up to date"
+        fi
+    fi
+    
+    # Create config.json if it doesn't exist
+    if [ ! -f "config.json" ]; then
+        echo "Creating WebSocket server config.json..."
+        # Get JWT secret from environment or use a default
+        # CRITICAL: Must extend to 32 bytes to match Flask backend's extended secret
+        # Flask extends the secret in custom_superset_config.py, so WebSocket must use the same extended version
+        ORIGINAL_SECRET="${ASYNC_QUERY_JWT_SECRET:-${SECRET_KEY:-CHANGE-ME}}"
+        
+        # Extend secret to 32 bytes using Python (same logic as Flask)
+        JWT_SECRET=$(python3 -c "
+secret = '${ORIGINAL_SECRET}'
+if len(secret) < 32:
+    multiplier = (32 // len(secret)) + 1
+    secret = (secret * multiplier)[:32]
+print(secret)
+")
+        
+        REDIS_HOST="${REDIS_HOST:-127.0.0.1}"
+        REDIS_PORT="${REDIS_PORT:-6379}"
+        REDIS_PASSWORD="${REDIS_PASSWORD:-}"
+        
+        cat > config.json <<EOF
+{
+  "port": 8080,
+  "logLevel": "info",
+  "logToFile": false,
+  "logFilename": "websocket.log",
+  "statsd": {
+    "host": "127.0.0.1",
+    "port": 8125,
+    "globalTags": []
+  },
+  "redis": {
+    "port": ${REDIS_PORT},
+    "host": "${REDIS_HOST}",
+    "password": "${REDIS_PASSWORD}",
+    "db": 0,
+    "ssl": false
+  },
+  "redisStreamPrefix": "async-events-",
+  "jwtAlgorithms": ["HS256"],
+  "jwtSecret": "${JWT_SECRET}",
+  "jwtCookieName": "async-token"
+}
+EOF
+        echo "✅ Created config.json with Redis and JWT settings"
+    fi
+    
+    # Check if Redis is accessible
+    if ! python -c "import redis; import os; r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', '6379'))); r.ping()" 2>/dev/null; then
+        echo "⚠️  Warning: Cannot connect to Redis. WebSocket server may not work properly."
+        echo "   Make sure Redis is running: redis-server"
+        echo "   Continuing anyway..."
+    fi
+    
+    # Start WebSocket server
+    echo "Starting WebSocket server on port 8080..."
+    
+    # CRITICAL: Extend JWT secret to 32 bytes to match Flask backend
+    # Flask extends the secret in custom_superset_config.py, so WebSocket must use the same extended version
+    ORIGINAL_SECRET="${ASYNC_QUERY_JWT_SECRET:-${SECRET_KEY:-CHANGE-ME}}"
+    EXTENDED_SECRET=$(python3 -c "
+secret = '${ORIGINAL_SECRET}'
+if len(secret) < 32:
+    multiplier = (32 // len(secret)) + 1
+    secret = (secret * multiplier)[:32]
+print(secret)
+")
+    
+    # Use environment variables for config overrides
+    export REDIS_HOST="${REDIS_HOST:-127.0.0.1}"
+    export REDIS_PORT="${REDIS_PORT:-6379}"
+    export JWT_SECRET="${EXTENDED_SECRET}"
+    export JWT_COOKIE_NAME="async-token"
+    export REDIS_STREAM_PREFIX="async-events-"
+    
+    npm start > websocket.log 2>&1 &
+    WEBSOCKET_PID=$!
+    cd ..
+    
+    sleep 2  # Give server time to start
+    
+    # Check if server started successfully
+    if ps -p $WEBSOCKET_PID > /dev/null 2>&1 || pgrep -f "node.*dist/index.js" > /dev/null; then
+        echo "✅ WebSocket server started successfully (PID: ${WEBSOCKET_PID:-$(pgrep -f 'node.*dist/index.js' | head -1)})"
+        echo "   Listening on: ws://localhost:8080"
+        echo "   Note: WebSocket server accepts connections on any path"
+        echo "   Frontend will connect to: ws://localhost:8080/insights"
+    else
+        echo "⚠️  Warning: WebSocket server may not have started. Check logs: superset-websocket/websocket.log"
+        echo "   WebSocket features will fall back to HTTP polling (this is normal)"
+    fi
+    
+    echo ""
+}
+
 if [ "$DEV_MODE" = "true" ]; then
     echo "🚀 Starting FULL DEVELOPMENT MODE..."
     echo ""
-    echo "This will start TWO servers:"
-    echo "  1. Backend (Flask):  http://localhost:8088/insights/"
-    echo "  2. Frontend (React): http://localhost:9000/insights/"
+    echo "This will start multiple services:"
+    echo "  1. Backend (Flask):      http://localhost:8088/insights/"
+    echo "  2. Frontend (React):     http://localhost:9000/insights/"
+    echo "  3. Celery Worker:        Processing async queries"
+    echo "  4. Celery Beat:          Running scheduled tasks"
+    echo "  5. WebSocket Server:     ws://localhost:8080/insights"
     echo ""
     echo "For development, use: http://localhost:9000/insights/"
     echo "The React dev server proxies API calls to the Flask backend"
     echo ""
-    echo "Default admin credentials:"
-    echo "  Username: admin"
-    echo "  Password: admin"
-    echo ""
+    
+    # Start Celery workers first
+    start_celery_workers
+    
+    # Start WebSocket server
+    start_websocket_server
     
     # Start backend server in background with URL prefix support
     echo "Starting backend server (Flask) on port 8088 with /insights prefix..."
@@ -353,7 +652,7 @@ if [ "$DEV_MODE" = "true" ]; then
     cd ..
     
     echo ""
-    echo "✅ Both servers are running!"
+    echo "✅ All services are running!"
     echo ""
     echo "🌐 Access points:"
     echo "  - Development UI: http://localhost:9000/insights/"
@@ -362,28 +661,90 @@ if [ "$DEV_MODE" = "true" ]; then
     echo "📝 Development Notes:"
     echo "  - Frontend hot-reloads on code changes"
     echo "  - Backend auto-restarts on Python changes"
-    echo "  - Use Ctrl+C to stop both servers"
+    echo "  - Celery workers process async queries in background"
+    echo "  - Celery Beat runs scheduled tasks (reports, alerts)"
+    echo "  - WebSocket server handles real-time async query updates"
+    echo "  - Use Ctrl+C to stop all services"
+    echo ""
+    echo "📊 Service Logs:"
+    echo "  - Celery Worker: tail -f celery_worker.log"
+    echo "  - Celery Beat:   tail -f celery_beat.log"
+    echo "  - WebSocket:     tail -f superset-websocket/websocket.log"
+    echo ""
+    echo "🔍 Service Status:"
+    # Check backend - look for wsgi_with_prefix.py process
+    if pgrep -f "wsgi_with_prefix.py" > /dev/null 2>&1 || pgrep -f "python.*wsgi" > /dev/null 2>&1; then
+        BACKEND_STATUS="✅ Running"
+    elif [ -n "$BACKEND_PID" ] && ps -p $BACKEND_PID > /dev/null 2>&1; then
+        BACKEND_STATUS="✅ Running"
+    else
+        BACKEND_STATUS="❌ Stopped"
+    fi
+    echo "  - Backend (Flask):    $BACKEND_STATUS"
+    
+    # Check frontend - look for webpack-dev-server or node process on port 9000
+    if [ -n "$FRONTEND_PID" ] && ps -p $FRONTEND_PID > /dev/null 2>&1; then
+        FRONTEND_STATUS="✅ Running"
+    elif pgrep -f "webpack-dev-server" > /dev/null 2>&1 || lsof -ti:9000 > /dev/null 2>&1; then
+        FRONTEND_STATUS="✅ Running"
+    else
+        FRONTEND_STATUS="❌ Stopped"
+    fi
+    echo "  - Frontend (React):   $FRONTEND_STATUS"
+    
+    echo "  - Celery Worker:      $(pgrep -f 'celery.*worker' > /dev/null && echo '✅ Running' || echo '❌ Stopped')"
+    echo "  - Celery Beat:        $(pgrep -f 'celery.*beat' > /dev/null && echo '✅ Running' || echo '❌ Stopped')"
+    echo "  - WebSocket Server:   $(pgrep -f 'node.*dist/index.js' > /dev/null && echo '✅ Running' || echo '❌ Stopped')"
     echo ""
     
-    # Wait for both processes
-    wait $BACKEND_PID $FRONTEND_PID
+    # Wait for all processes
+    wait $BACKEND_PID $FRONTEND_PID $CELERY_WORKER_PID $CELERY_BEAT_PID $WEBSOCKET_PID 2>/dev/null || wait
     
 else
     echo "🚀 Starting PRODUCTION MODE..."
     echo ""
     echo "Frontend: Built and optimized"
     echo "Backend:  Starting Flask server"
+    echo "Workers:  Starting Celery workers and beat"
+    echo "WebSocket: Starting WebSocket server"
     echo ""
+    
+    # Start Celery workers first
+    start_celery_workers
+    
+    # Start WebSocket server
+    start_websocket_server
+    
     echo "Access your local instance at: http://localhost:8088/insights/"
     echo ""
-    echo "Default admin credentials:"
-    echo "  Username: admin"
-    echo "  Password: admin"
+    echo "📊 Service Logs:"
+    echo "  - Celery Worker: tail -f celery_worker.log"
+    echo "  - Celery Beat:   tail -f celery_beat.log"
+    echo "  - WebSocket:     tail -f superset-websocket/websocket.log"
     echo ""
-    echo "Press Ctrl+C to stop the server"
+    echo "🔍 Service Status:"
+    # Check backend - look for wsgi_with_prefix.py process
+    if pgrep -f "wsgi_with_prefix.py" > /dev/null 2>&1 || pgrep -f "python.*wsgi" > /dev/null 2>&1; then
+        BACKEND_STATUS="✅ Running"
+    elif [ -n "$BACKEND_PID" ] && ps -p $BACKEND_PID > /dev/null 2>&1; then
+        BACKEND_STATUS="✅ Running"
+    else
+        BACKEND_STATUS="❌ Stopped"
+    fi
+    echo "  - Backend (Flask):    $BACKEND_STATUS"
+    
+    echo "  - Celery Worker:      $(pgrep -f 'celery.*worker' > /dev/null && echo '✅ Running' || echo '❌ Stopped')"
+    echo "  - Celery Beat:        $(pgrep -f 'celery.*beat' > /dev/null && echo '✅ Running' || echo '❌ Stopped')"
+    echo "  - WebSocket Server:   $(pgrep -f 'node.*dist/index.js' > /dev/null && echo '✅ Running' || echo '❌ Stopped')"
+    echo ""
+    echo "Press Ctrl+C to stop all services"
     echo ""
     
     # Start Superset backend server with URL prefix
     echo "Starting backend server with /insights prefix..."
-    python wsgi_with_prefix.py
+    python wsgi_with_prefix.py &
+    BACKEND_PID=$!
+    
+    # Wait for backend process
+    wait $BACKEND_PID
 fi

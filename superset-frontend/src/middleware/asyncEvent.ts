@@ -189,29 +189,75 @@ let wsConnectTimeout: any;
 let ws: WebSocket;
 
 const wsConnect = (): void => {
-  let url = config.GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL;
-  if (lastReceivedEventId) url += `?last_id=${lastReceivedEventId}`;
+  let url = config.GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL || '';
+  
+  // Ensure /insights prefix is present for same-origin WebSocket connections
+  if (url) {
+    try {
+      const urlObj = new URL(url, window.location.href);
+      const currentOrigin = `${window.location.protocol}//${window.location.host}`;
+      
+      // If WebSocket URL is to the same origin, ensure /insights prefix
+      if (urlObj.origin === currentOrigin && !urlObj.pathname.includes('/insights')) {
+        // Prepend /insights to the path
+        const pathWithoutLeadingSlash = urlObj.pathname.startsWith('/')
+          ? urlObj.pathname.slice(1)
+          : urlObj.pathname;
+        urlObj.pathname = `/insights/${pathWithoutLeadingSlash}`.replace(/\/+/g, '/');
+        url = urlObj.toString();
+      }
+      
+      // Remove trailing slash from path (but keep query params)
+      if (url.endsWith('/') && !url.includes('?')) {
+        url = url.slice(0, -1);
+      }
+    } catch (e) {
+      // If URL parsing fails, treat as relative path and ensure /insights prefix
+      if (!url.includes('/insights') && !url.startsWith('ws://') && !url.startsWith('wss://')) {
+        url = `/insights${url.startsWith('/') ? '' : '/'}${url}`.replace(/\/+/g, '/');
+      }
+    }
+  }
+  
+  if (lastReceivedEventId) {
+    url += url.includes('?') ? '&' : '?';
+    url += `last_id=${lastReceivedEventId}`;
+  }
+  
+  // Silently create WebSocket connection - no logging to reduce console noise
+  try {
   ws = new WebSocket(url);
+  } catch (err) {
+    // Silently fall back to polling if WebSocket creation fails
+    loadEventsFromApi();
+    return;
+  }
 
   ws.addEventListener('open', () => {
-    logging.log('WebSocket connected');
+    // Silently handle successful connection - no logging
     clearTimeout(wsConnectTimeout);
     wsConnectRetries = 0;
   });
 
-  ws.addEventListener('close', () => {
+  ws.addEventListener('close', (event) => {
+    // Silently handle close events - no logging to reduce console noise
     wsConnectTimeout = setTimeout(() => {
       wsConnectRetries += 1;
       if (wsConnectRetries <= wsConnectMaxRetries) {
+        // Silently retry - no logging
         wsConnect();
       } else {
-        logging.warn('WebSocket not available, falling back to async polling');
+        // Silently fall back to polling - no logging
         loadEventsFromApi();
       }
     }, wsConnectErrorDelay);
   });
 
-  ws.addEventListener('error', () => {
+  ws.addEventListener('error', (event) => {
+    // Silently handle errors - prevent browser from logging
+    // Suppress the error event to prevent browser console noise
+    event.stopPropagation();
+    event.preventDefault();
     // https://developer.mozilla.org/en-US/docs/Web/API/WebSocket/readyState
     if (ws.readyState < 2) ws.close();
   });

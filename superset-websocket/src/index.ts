@@ -285,10 +285,23 @@ export const processStreamResults = (results: StreamResult[]): void => {
  * configured via 'jwtCookieName' in the config.
  */
 const readChannelId = (request: http.IncomingMessage): string => {
-  const cookies = cookie.parse(request.headers.cookie || '');
+  const cookieHeader = request.headers.cookie || '';
+  const cookies = cookie.parse(cookieHeader);
   const token = cookies[opts.jwtCookieName];
 
-  if (!token) throw new Error('JWT not present');
+  // Debug logging
+  logger.debug(`WebSocket upgrade request - Cookie header: ${cookieHeader ? 'present' : 'missing'}`);
+  logger.debug(`WebSocket upgrade request - Cookie names: ${Object.keys(cookies).join(', ')}`);
+  logger.debug(`WebSocket upgrade request - Looking for cookie: ${opts.jwtCookieName}`);
+  logger.debug(`WebSocket upgrade request - Token found: ${token ? 'yes' : 'no'}`);
+
+  if (!token) {
+    logger.error(`JWT cookie '${opts.jwtCookieName}' not found in request cookies`);
+    logger.error(`Available cookies: ${Object.keys(cookies).join(', ') || 'none'}`);
+    logger.error(`Request URL: ${request.url}`);
+    logger.error(`Request headers: ${JSON.stringify(request.headers)}`);
+    throw new Error('JWT not present');
+  }
   const jwtPayload = jwt.verify(token, opts.jwtSecret, {
     algorithms: opts.jwtAlgorithms as Algorithm[],
     complete: false,

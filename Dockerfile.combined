@@ -1,0 +1,345 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+######################################################################
+# Combined Dockerfile for Superset with Celery Workers and WebSocket
+# This image includes:
+# - Superset Flask application (with /insights URL prefix)
+# - Celery worker for async queries
+# - Celery Beat for scheduled tasks
+# - WebSocket server for real-time async query updates
+######################################################################
+ARG PY_VER=3.11.13-slim-bookworm
+ARG NODE_VER=20-bookworm-slim
+ARG BUILDPLATFORM=${BUILDPLATFORM:-amd64}
+
+######################################################################
+# Frontend build stage
+######################################################################
+FROM --platform=${BUILDPLATFORM} node:${NODE_VER} AS superset-node
+
+# Build argument for Node.js memory limit (default: 16384MB = 16GB)
+# Increase this if you have more RAM available in Docker Desktop
+ARG NODE_OPTIONS="--max_old_space_size=16384"
+
+# Install system dependencies required for node-gyp
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    python3 \
+    zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app/superset-frontend
+
+# Create necessary folders to avoid errors in subsequent steps
+RUN mkdir -p /app/superset/static/assets \
+             /app/superset/translations
+
+# Copy package files for dependency installation
+COPY superset-frontend/package.json superset-frontend/package-lock.json ./
+
+# Install dependencies with proper Node.js memory settings
+# CRITICAL: Set NODE_OPTIONS to prevent out-of-memory errors during build
+ENV NODE_OPTIONS=${NODE_OPTIONS}
+# Enable Chrome/Chromium download for screenshots, PDF exports, alerts, and reports
+ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=false
+ENV PUPPETEER_SKIP_DOWNLOAD=false
+
+# Install dependencies with memory-efficient flags
+RUN npm ci --legacy-peer-deps --no-audit --prefer-offline
+
+# Copy frontend source
+COPY superset-frontend/ ./
+
+# Build frontend with insights URL prefix
+# Use production build mode to optimize memory usage
+ENV ASSET_BASE_URL="/insights"
+ENV NODE_ENV=production
+# Build with increased memory and production optimizations
+# CRITICAL: Explicitly set ASSET_BASE_URL in RUN command to ensure /insights prefix
+RUN export ASSET_BASE_URL="/insights" && npm run build
+
+# Copy translation files if needed
+COPY superset/translations /app/superset/translations
+
+######################################################################
+# WebSocket build stage - Compile TypeScript
+######################################################################
+FROM --platform=${BUILDPLATFORM} node:${NODE_VER} AS websocket-build
+
+# CRITICAL: Verify Node.js version is 20.x before proceeding
+RUN echo "🔍 Verifying Node.js version in WebSocket build stage..." && \
+    NODE_VER=$(node --version) && \
+    echo "   Node.js version: $NODE_VER" && \
+    if ! echo "$NODE_VER" | grep -q "^v20\."; then \
+        echo "❌ ERROR: Node.js version is not 20.x. Got: $NODE_VER" && \
+        echo "   This will cause npm compatibility issues" && \
+        exit 1; \
+    fi && \
+    echo "✅ Node.js 20.x verified in build stage"
+
+WORKDIR /app/superset-websocket
+
+# Copy package files
+COPY superset-websocket/package.json superset-websocket/package-lock.json ./
+
+# CRITICAL: Install dependencies (including dev dependencies for build)
+# We'll copy node_modules to production, so install all deps here
+# This ensures TypeScript and all dependencies are available
+RUN echo "📦 Installing WebSocket server dependencies..." && \
+    npm ci --no-audit && \
+    echo "✅ Dependencies installed successfully" && \
+    # Verify critical packages are installed
+    if [ ! -d "node_modules" ]; then \
+        echo "❌ ERROR: node_modules directory not created" && \
+        exit 1; \
+    fi && \
+    echo "✅ node_modules directory verified"
+
+# Copy source code
+COPY superset-websocket/ ./
+
+# Build TypeScript
+RUN echo "🔨 Building WebSocket server TypeScript code..." && \
+    npm run build && \
+    # Verify build output exists
+    if [ ! -f "dist/index.js" ]; then \
+        echo "❌ ERROR: Build failed - dist/index.js not found" && \
+        exit 1; \
+    fi && \
+    echo "✅ WebSocket server built successfully (dist/index.js exists)"
+
+######################################################################
+# Python base stage
+######################################################################
+FROM python:${PY_VER} AS python-base
+
+ARG SUPERSET_HOME="/app/superset_home"
+ENV SUPERSET_HOME=${SUPERSET_HOME}
+
+RUN mkdir -p $SUPERSET_HOME
+RUN useradd --user-group -d ${SUPERSET_HOME} -m --no-log-init --shell /bin/bash superset \
+    && chmod -R 1777 $SUPERSET_HOME \
+    && chown -R superset:superset $SUPERSET_HOME
+
+# Install uv for faster package management
+RUN pip install --no-cache-dir --upgrade uv
+
+# Create virtual environment
+RUN uv venv /app/.venv
+ENV PATH="/app/.venv/bin:${PATH}"
+
+######################################################################
+# Combined production stage
+######################################################################
+FROM python-base AS combined
+
+ENV SUPERSET_HOME="/app/superset_home" \
+    HOME="/app/superset_home" \
+    SUPERSET_ENV="production" \
+    FLASK_APP="superset.app:create_app()" \
+    PYTHONPATH="/app/pythonpath:/app" \
+    SUPERSET_PORT="8088" \
+    WEBSOCKET_PORT="8080" \
+    NODE_ENV="production"
+
+WORKDIR /app
+
+# Install system dependencies including build tools for Python packages
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    curl \
+    vim \
+    libsasl2-dev \
+    libsasl2-modules-gssapi-mit \
+    libpq-dev \
+    libpq5 \
+    libldap2-dev \
+    libldap-common \
+    libldap-2.5-0 \
+    default-libmysqlclient-dev \
+    libmariadb3 \
+    pkg-config \
+    gnupg \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Node.js 20.x and npm
+# CRITICAL: Must install Node.js 20.x (not Debian's 18.x) for npm compatibility
+# Use official Node.js binary installation method for reliability
+RUN apt-get update && \
+    apt-get install -y ca-certificates wget curl xz-utils && \
+    update-ca-certificates && \
+    # Remove any existing nodejs to avoid conflicts
+    apt-get remove -y nodejs nodejs-doc 2>/dev/null || true && \
+    # Install Node.js 20.x using official binary (most reliable method)
+    NODE_VERSION="20.18.0" && \
+    ARCH=$(dpkg --print-architecture) && \
+    if [ "$ARCH" = "amd64" ]; then NODE_ARCH="x64"; \
+    elif [ "$ARCH" = "arm64" ]; then NODE_ARCH="arm64"; \
+    else NODE_ARCH="x64"; fi && \
+    echo "📦 Installing Node.js ${NODE_VERSION} (${NODE_ARCH})..." && \
+    (curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -o /tmp/node.tar.xz || \
+     wget --no-check-certificate -O /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" || \
+     curl -kfsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -o /tmp/node.tar.xz) && \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 && \
+    rm -f /tmp/node.tar.xz && \
+    # Verify installation and version
+    echo "✅ Verifying Node.js installation..." && \
+    NODE_VER=$(node --version) && \
+    NPM_VER=$(npm --version) && \
+    echo "   Node.js version: $NODE_VER" && \
+    echo "   npm version: $NPM_VER" && \
+    # CRITICAL: Ensure we have Node.js 20.x (not 18.x) - fail build if wrong version
+    if ! echo "$NODE_VER" | grep -q "^v20\."; then \
+        echo "❌ ERROR: Node.js version is not 20.x. Got: $NODE_VER" && \
+        echo "   This will cause npm compatibility issues and WebSocket build failures" && \
+        exit 1; \
+    fi && \
+    echo "✅ Node.js 20.x installation verified successfully" && \
+    rm -rf /var/lib/apt/lists/*
+
+# Set up necessary directories
+RUN mkdir -p \
+      ${PYTHONPATH} \
+      superset/static \
+      requirements \
+      superset-frontend \
+      superset-websocket \
+      apache_superset.egg-info \
+    && touch superset/static/version_info.json
+
+# Copy required files for Python build
+COPY pyproject.toml setup.py MANIFEST.in README.md ./
+COPY superset-frontend/package.json superset-frontend/
+COPY requirements/ requirements/
+
+# Install Python dependencies
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install -r requirements/base.txt
+
+# Install database drivers and additional dependencies
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install \
+    psycopg2-binary \
+    flask-cors==4.0.0 \
+    mysqlclient \
+    pymysql
+
+# Copy application files
+COPY superset/ superset/
+COPY custom_superset_config.py ./
+COPY wsgi_with_prefix.py ./
+COPY init-and-run-combined.sh ./
+RUN chmod +x init-and-run-combined.sh
+
+# Install Superset
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install .
+
+# Install Playwright and optionally setup headless browsers
+ARG INCLUDE_CHROMIUM="true"
+ARG INCLUDE_FIREFOX="false"
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    if [ "$INCLUDE_CHROMIUM" = "true" ] || [ "$INCLUDE_FIREFOX" = "true" ]; then \
+        uv pip install playwright && \
+        playwright install-deps && \
+        if [ "$INCLUDE_CHROMIUM" = "true" ]; then playwright install chromium; fi && \
+        if [ "$INCLUDE_FIREFOX" = "true" ]; then playwright install firefox; fi; \
+    else \
+        echo "Skipping browser installation"; \
+    fi
+
+# Copy built frontend assets from the frontend stage
+COPY --from=superset-node /app/superset/static/assets superset/static/assets
+
+# Copy built frontend translations from the frontend stage
+COPY --from=superset-node /app/superset/translations superset/translations
+
+# Copy WebSocket server files from build stage
+# Copy the built dist, package files, and node_modules (production dependencies)
+COPY --from=websocket-build /app/superset-websocket/dist ./superset-websocket/dist
+COPY --from=websocket-build /app/superset-websocket/package*.json ./superset-websocket/
+COPY --from=websocket-build /app/superset-websocket/node_modules ./superset-websocket/node_modules
+COPY superset-websocket/extend-jwt-secret.sh ./superset-websocket/
+RUN chmod +x ./superset-websocket/extend-jwt-secret.sh
+
+# CRITICAL: Verify WebSocket dependencies are installed
+# This ensures node_modules exists and contains required packages
+RUN echo "🔍 Verifying WebSocket server dependencies..." && \
+    if [ ! -d "./superset-websocket/node_modules" ]; then \
+        echo "❌ ERROR: node_modules not found in superset-websocket" && \
+        echo "   Dependencies were not installed during build stage" && \
+        exit 1; \
+    fi && \
+    # Verify node_modules is not empty and contains packages
+    if [ ! -f "./superset-websocket/node_modules/.package-lock.json" ] && [ ! -d "./superset-websocket/node_modules/ws" ]; then \
+        echo "⚠️  Warning: node_modules may be incomplete" && \
+        echo "   Verifying critical packages..." && \
+        (cd ./superset-websocket && npm list --depth=0 2>/dev/null || echo "   npm list failed, but continuing..."); \
+    fi && \
+    # Verify dist/index.js exists (build output)
+    if [ ! -f "./superset-websocket/dist/index.js" ]; then \
+        echo "⚠️  Warning: dist/index.js not found - will be built at runtime" && \
+        echo "   This is OK if FORCE_REBUILD_WEBSOCKET=true is set"; \
+    else \
+        echo "✅ WebSocket build output verified (dist/index.js exists)"; \
+    fi && \
+    echo "✅ WebSocket server dependencies verified" && \
+    # Verify Node.js is available for runtime (needed for WebSocket server)
+    echo "🔍 Verifying Node.js runtime..." && \
+    NODE_VER=$(node --version) && \
+    NPM_VER=$(npm --version) && \
+    echo "   Node.js version: $NODE_VER" && \
+    echo "   npm version: $NPM_VER" && \
+    if ! echo "$NODE_VER" | grep -q "^v20\."; then \
+        echo "❌ ERROR: Node.js runtime is not 20.x. Got: $NODE_VER" && \
+        echo "   This will cause WebSocket server startup failures" && \
+        exit 1; \
+    fi && \
+    echo "✅ Node.js 20.x runtime verified for WebSocket server"
+
+# Note: We copy node_modules from the build stage to avoid needing to run npm install
+# in the production stage. We need Node.js 20.x runtime for running the WebSocket server.
+# TypeScript (tsc) is included in node_modules from the build stage, so rebuilds at runtime will work.
+# If dependencies are missing, the init-and-run-combined.sh script will run npm install as a fallback.
+
+WORKDIR /app
+
+# Fix Flask-AppBuilder static files symlink to point to correct subdirectory
+RUN mkdir -p superset/static && \
+    ln -sf /app/.venv/lib/python3.11/site-packages/flask_appbuilder/static/appbuilder superset/static/appbuilder
+
+# Compile Python bytecode for better performance
+RUN python -m compileall /app/superset
+
+# Set ownership
+RUN chown -R superset:superset /app
+
+# Health check - check Flask app health endpoint
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -f "http://localhost:${SUPERSET_PORT}/insights/health" || exit 1
+
+# Switch to superset user
+USER superset
+
+# Expose ports
+EXPOSE ${SUPERSET_PORT} ${WEBSOCKET_PORT}
+
+# Default command - starts all services
+CMD ["/app/init-and-run-combined.sh"]
+
