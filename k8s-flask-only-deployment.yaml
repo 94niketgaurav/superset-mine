@@ -1,0 +1,221 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: insights-flask
+  namespace: testinsights
+  labels:
+    app: superset-flask
+    component: web-server
+spec:
+  replicas: 1
+  revisionHistoryLimit: 10
+  progressDeadlineSeconds: 600
+  selector:
+    matchLabels:
+      app: superset-flask
+      component: web-server
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 25%
+      maxSurge: 25%
+  template:
+    metadata:
+      labels:
+        app: superset-flask
+        component: web-server
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: superset-flask
+          image: registry.314ecorp.tech/superset-insights-flask:test-1
+          imagePullPolicy: Always
+          command:
+            - /app/init-and-run-flask-only.sh
+          ports:
+            - name: http
+              containerPort: 8088
+              protocol: TCP
+          env:
+            - name: ENABLE_PROXY_FIX
+              value: 'true'
+            - name: SUPERSET_APP_ROOT
+              value: /insights
+            - name: SUPERSET_FEATURE_EMBEDDED_SUPERSET
+              value: 'true'
+            - name: SUPERSET_FEATURE_DASHBOARD_RBAC
+              value: 'true'
+            - name: SUPERSET_FEATURE_DASHBOARD_NATIVE_FILTERS
+              value: 'true'
+            - name: GUEST_TOKEN_JWT_EXP_SECONDS
+              value: '1800'
+            - name: SUPERSET_FEATURE_DISABLE_SHARE_CHART
+              value: 'true'
+            - name: CHART_DATA_CACHE_TIMEOUT
+              value: '7200'
+            - name: RESULTS_BACKEND_TIMEOUT
+              value: '7200'
+            - name: SUPERSET_WEBSERVER_TIMEOUT
+              value: '7200'
+            - name: SQLLAB_TIMEOUT
+              value: '7200'
+            - name: SUPERSET_FEATURE_DISABLE_EDIT_CHART
+              value: 'true'
+            - name: SUPERSET_GUEST_TOKEN_JWT_EXP_SECONDS
+              value: '43200'
+            - name: PYTHONUNBUFFERED
+              value: '1'
+            - name: COMPOSE_PROJECT_NAME
+              value: superset
+            - name: DEV_MODE
+              value: 'false'
+            - name: DATABASE_DB
+              value: insights
+            - name: DATABASE_HOST
+              value: db-cluster-ha.postgresql.svc.cluster.local
+            - name: DATABASE_USER
+              value: insights
+            - name: DATABASE_PORT
+              value: '5432'
+            - name: DATABASE_DIALECT
+              value: postgresql
+            - name: DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: DATABASE_PASSWORD
+            - name: REDIS_HOST
+              value: cache.insights.svc.cluster.local
+            - name: REDIS_PORT
+              value: '6379'
+            - name: SUPERSET_BASE_URL
+              value: https://testinsights.314ecorp.tech
+            - name: PYTHONPATH
+              value: /app/pythonpath
+            - name: FLASK_DEBUG
+              value: 'true'
+            - name: SUPERSET_ENV
+              value: production
+            - name: SUPERSET_LOAD_EXAMPLES
+              value: 'no'
+            - name: CYPRESS_CONFIG
+              value: 'false'
+            - name: SUPERSET_PORT
+              value: '8088'
+            - name: ENABLE_PLAYWRIGHT
+              value: 'false'
+            - name: PUPPETEER_SKIP_CHROMIUM_DOWNLOAD
+              value: 'true'
+            - name: BUILD_SUPERSET_FRONTEND_IN_DOCKER
+              value: 'false'
+            - name: SUPERSET_LOG_LEVEL
+              value: info
+            - name: ALLOWED_ORIGINS
+              value: https://testinsights.314ecorp.tech,https://.*\.okjeeves\.tech
+            - name: ENABLE_CORS
+              value: 'true'
+            - name: SUPERSET_X_FRAME_OPTIONS
+              value: ALLOW-FROM https://testinsights.314ecorp.tech/
+            - name: SUPERSET_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: SUPERSET_SECRET_KEY
+            - name: PRODUCTION_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: PRODUCTION_SECRET_KEY
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: SECRET_KEY
+            - name: ASYNC_QUERY_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: SECRET_KEY
+            - name: RABBITMQ_HOST
+              value: rabbitmq.queue-system.svc.cluster.local
+            - name: RABBITMQ_PORT
+              value: '5672'
+            - name: RABBITMQ_USER
+              value: admin
+            - name: RABBITMQ_PASSWORD
+              value: 314e.com
+            - name: RABBITMQ_VHOST
+              value: /
+            - name: GLOBAL_ASYNC_QUERIES
+              value: 'true'
+            - name: GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL
+              value: 'ws://insights-websocket-service:8080/insights'
+            - name: GLOBAL_ASYNC_QUERIES_TRANSPORT
+              value: 'ws'
+            - name: GUNICORN_WORKERS
+              value: '4'
+          resources:
+            limits:
+              cpu: '3'
+              memory: 4Gi
+            requests:
+              cpu: '2'
+              memory: 2Gi
+          livenessProbe:
+            httpGet:
+              path: /insights/health
+              port: 8088
+              scheme: HTTP
+            initialDelaySeconds: 60
+            timeoutSeconds: 10
+            periodSeconds: 30
+            successThreshold: 1
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /insights/health
+              port: 8088
+              scheme: HTTP
+            initialDelaySeconds: 30
+            timeoutSeconds: 5
+            periodSeconds: 10
+            successThreshold: 1
+            failureThreshold: 3
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          securityContext:
+            privileged: false
+            readOnlyRootFilesystem: false
+            allowPrivilegeEscalation: false
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 60
+      dnsPolicy: ClusterFirst
+      nodeSelector:
+        app: 314e
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        fsGroup: 0
+      imagePullSecrets:
+        - name: registrycred
+      schedulerName: default-scheduler
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: insights-flask-service
+  namespace: testinsights
+  labels:
+    app: superset-flask
+    component: web-server
+spec:
+  selector:
+    app: superset-flask
+    component: web-server
+  ports:
+    - name: http
+      port: 8088
+      targetPort: 8088
+      protocol: TCP
+  type: ClusterIP

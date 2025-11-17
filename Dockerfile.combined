@@ -60,7 +60,34 @@ ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=false
 ENV PUPPETEER_SKIP_DOWNLOAD=false
 
 # Install dependencies with memory-efficient flags
-RUN npm ci --legacy-peer-deps --no-audit --prefer-offline
+# Add retry logic for network failures
+RUN echo "📦 Installing frontend dependencies..." && \
+    # Configure npm for better network reliability
+    npm config set fetch-retries 5 && \
+    npm config set fetch-retry-mintimeout 20000 && \
+    npm config set fetch-retry-maxtimeout 120000 && \
+    npm config set fetch-timeout 300000 && \
+    # Retry npm ci up to 3 times on network failures
+    MAX_RETRIES=3 && \
+    RETRY_COUNT=0 && \
+    while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do \
+        echo "   Attempt $((RETRY_COUNT + 1))/$MAX_RETRIES..." && \
+        if npm ci --legacy-peer-deps --no-audit --prefer-offline 2>&1; then \
+            echo "✅ Frontend dependencies installed successfully" && \
+            break; \
+        else \
+            RETRY_COUNT=$((RETRY_COUNT + 1)); \
+            if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then \
+                echo "⚠️  Network error, retrying in 10 seconds... (attempt $RETRY_COUNT/$MAX_RETRIES)" && \
+                sleep 10; \
+            else \
+                echo "❌ ERROR: Failed to install dependencies after $MAX_RETRIES attempts" && \
+                echo "   This is usually a network connectivity issue" && \
+                echo "   Check your internet connection or Docker network settings" && \
+                exit 1; \
+            fi; \
+        fi; \
+    done
 
 # Copy frontend source
 COPY superset-frontend/ ./
@@ -71,7 +98,18 @@ ENV ASSET_BASE_URL="/insights"
 ENV NODE_ENV=production
 # Build with increased memory and production optimizations
 # CRITICAL: Explicitly set ASSET_BASE_URL in RUN command to ensure /insights prefix
-RUN export ASSET_BASE_URL="/insights" && npm run build
+RUN echo "🔨 Building Superset frontend with /insights prefix..." && \
+    export ASSET_BASE_URL="/insights" && \
+    npm run build && \
+    # Verify build output exists
+    if [ ! -d "../superset/static/assets" ]; then \
+        echo "❌ ERROR: Frontend build failed - assets directory not found" && \
+        echo "   Expected: ../superset/static/assets" && \
+        echo "   Current directory: $(pwd)" && \
+        ls -la ../superset/static/ 2>/dev/null || echo "   ../superset/static/ does not exist" && \
+        exit 1; \
+    fi && \
+    echo "✅ Frontend build completed successfully"
 
 # Copy translation files if needed
 COPY superset/translations /app/superset/translations
@@ -100,9 +138,34 @@ COPY superset-websocket/package.json superset-websocket/package-lock.json ./
 # CRITICAL: Install dependencies (including dev dependencies for build)
 # We'll copy node_modules to production, so install all deps here
 # This ensures TypeScript and all dependencies are available
+# Add retry logic for network failures
 RUN echo "📦 Installing WebSocket server dependencies..." && \
-    npm ci --no-audit && \
-    echo "✅ Dependencies installed successfully" && \
+    # Configure npm for better network reliability
+    npm config set fetch-retries 5 && \
+    npm config set fetch-retry-mintimeout 20000 && \
+    npm config set fetch-retry-maxtimeout 120000 && \
+    npm config set fetch-timeout 300000 && \
+    # Retry npm ci up to 3 times on network failures
+    MAX_RETRIES=3 && \
+    RETRY_COUNT=0 && \
+    while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do \
+        echo "   Attempt $((RETRY_COUNT + 1))/$MAX_RETRIES..." && \
+        if npm ci --no-audit --prefer-offline 2>&1; then \
+            echo "✅ Dependencies installed successfully" && \
+            break; \
+        else \
+            RETRY_COUNT=$((RETRY_COUNT + 1)); \
+            if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then \
+                echo "⚠️  Network error, retrying in 10 seconds... (attempt $RETRY_COUNT/$MAX_RETRIES)" && \
+                sleep 10; \
+            else \
+                echo "❌ ERROR: Failed to install dependencies after $MAX_RETRIES attempts" && \
+                echo "   This is usually a network connectivity issue" && \
+                echo "   Check your internet connection or Docker network settings" && \
+                exit 1; \
+            fi; \
+        fi; \
+    done && \
     # Verify critical packages are installed
     if [ ! -d "node_modules" ]; then \
         echo "❌ ERROR: node_modules directory not created" && \
@@ -114,14 +177,41 @@ RUN echo "📦 Installing WebSocket server dependencies..." && \
 COPY superset-websocket/ ./
 
 # Build TypeScript
+# CRITICAL: Verify we're in the correct directory and have all required files
 RUN echo "🔨 Building WebSocket server TypeScript code..." && \
+    pwd && \
+    ls -la && \
+    # Verify source files exist
+    if [ ! -f "src/index.ts" ]; then \
+        echo "❌ ERROR: src/index.ts not found" && \
+        echo "   Current directory: $(pwd)" && \
+        echo "   Files in directory:" && \
+        ls -la && \
+        exit 1; \
+    fi && \
+    if [ ! -f "tsconfig.json" ]; then \
+        echo "❌ ERROR: tsconfig.json not found" && \
+        exit 1; \
+    fi && \
+    echo "✅ Source files verified (src/index.ts and tsconfig.json exist)" && \
+    # Run the build
     npm run build && \
     # Verify build output exists
     if [ ! -f "dist/index.js" ]; then \
         echo "❌ ERROR: Build failed - dist/index.js not found" && \
+        echo "   Build command succeeded but output file missing" && \
+        echo "   Checking dist directory:" && \
+        ls -la dist/ 2>/dev/null || echo "   dist/ directory does not exist" && \
         exit 1; \
     fi && \
-    echo "✅ WebSocket server built successfully (dist/index.js exists)"
+    # Verify the build output is valid JavaScript
+    if ! head -1 dist/index.js | grep -q "use strict\|function\|const\|var\|let\|import\|export"; then \
+        echo "❌ ERROR: Build output appears invalid (not valid JavaScript)" && \
+        echo "   First line of dist/index.js:" && \
+        head -1 dist/index.js && \
+        exit 1; \
+    fi && \
+    echo "✅ WebSocket server built successfully (dist/index.js exists and is valid)"
 
 ######################################################################
 # Python base stage
@@ -244,8 +334,25 @@ RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
 COPY superset/ superset/
 COPY custom_superset_config.py ./
 COPY wsgi_with_prefix.py ./
+
+# Copy and verify init-and-run-combined.sh script
+# CRITICAL: This script orchestrates Flask + Celery Worker + Celery Beat + WebSocket
+# IMPORTANT: Always rebuild with --no-cache if you update this script to ensure latest version is used
 COPY init-and-run-combined.sh ./
-RUN chmod +x init-and-run-combined.sh
+RUN chmod +x init-and-run-combined.sh && \
+    # Verify the script exists and is executable
+    test -f init-and-run-combined.sh && \
+    test -x init-and-run-combined.sh && \
+    # Show script info for verification
+    echo "✅ init-and-run-combined.sh copied successfully" && \
+    echo "📋 Script details:" && \
+    ls -lh init-and-run-combined.sh && \
+    # Verify it contains expected content (check for key functions)
+    echo "🔍 Verifying script content..." && \
+    (grep -q "2025-11-14" init-and-run-combined.sh && echo "   ✅ Script version: 2025-11-14 (latest)") || \
+    (grep -q "async_queries\|superset.tasks.async_queries" init-and-run-combined.sh && echo "   ✅ Contains async_queries support") && \
+    grep -q "Celery Worker\|WebSocket\|cleanup" init-and-run-combined.sh && \
+    echo "✅ Script verification passed - contains required functions"
 
 # Install Superset
 RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \

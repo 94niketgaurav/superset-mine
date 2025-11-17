@@ -133,9 +133,7 @@ class InsightsRedirectMiddleware:
         self.app = app
     
     def __call__(self, environ, start_response):
-        # DEBUG: Log requests reaching the middleware
         path = environ.get('PATH_INFO', '')
-        print(f'🔍 InsightsRedirectMiddleware received: {path}')
         
         def custom_start_response(status, response_headers, exc_info=None):
             # Fix ALL redirect headers to ALWAYS include /insights prefix
@@ -168,11 +166,7 @@ class InsightsRedirectMiddleware:
                         # Fix double prefix
                         header_value = header_value.replace('/insights/insights/', '/insights/')
                     
-                    # Log ALL redirects for debugging Cloudflare issue
-                    if original_value != header_value:
-                        print(f'🔧 FIXED redirect: {original_value} → {header_value}')
-                    else:
-                        print(f'✅ Redirect OK: {header_value}')
+                    # Redirects are fixed silently (no logging to reduce noise)
                     
                 new_headers.append((header_name, header_value))
             return start_response(status, new_headers, exc_info)
@@ -187,8 +181,6 @@ class InsightsRedirectMiddleware:
         # Ensure HTTP_HOST is set for proper URL generation
         if not environ.get('HTTP_HOST'):
             environ['HTTP_HOST'] = environ.get('HTTP_X_FORWARDED_HOST', 'localhost:8088')
-        
-        print(f'   SCRIPT_NAME: {environ["SCRIPT_NAME"]}, PATH_INFO: {environ["PATH_INFO"]}')
         
         return self.app(environ, custom_start_response)
 

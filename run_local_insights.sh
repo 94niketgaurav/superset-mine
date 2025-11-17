@@ -62,6 +62,24 @@ if [ -z "$SUPERSET_SECRET_KEY" ] || [ ${#SUPERSET_SECRET_KEY} -lt 32 ]; then
     echo "⚠️  Setting fallback SECRET_KEY (32+ bytes required for JWT tokens)"
 fi
 
+# Display RabbitMQ configuration if set
+if [ -n "$RABBITMQ_HOST" ]; then
+    echo "✅ RabbitMQ configuration detected:"
+    echo "   Host: $RABBITMQ_HOST"
+    echo "   Port: ${RABBITMQ_PORT:-5672}"
+    echo "   User: ${RABBITMQ_USER:-superset}"
+    echo "   VHost: ${RABBITMQ_VHOST:-/}"
+else
+    echo "ℹ️  RabbitMQ not configured (RABBITMQ_HOST not set)"
+    echo "   Celery will use fallback broker (Redis/KVRocks)"
+    echo "   To use RabbitMQ, set in .env.local:"
+    echo "   export RABBITMQ_HOST=rabbitmq.queue-system.svc.cluster.local"
+    echo "   export RABBITMQ_PORT=5672"
+    echo "   export RABBITMQ_USER=<your-username>"
+    echo "   export RABBITMQ_PASSWORD=<your-password>"
+fi
+
+echo ""
 echo "✅ Environment configured:"
 echo "   - Config module: $SUPERSET_CONFIG"
 echo "   - App root: $SUPERSET_APP_ROOT"
@@ -334,67 +352,265 @@ start_celery_workers() {
     echo ""
     echo "🌾 Starting Celery workers for async queries..."
     
-    # Check if Redis is accessible
-    if ! python -c "import redis; import os; r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', '6379'))); r.ping()" 2>/dev/null; then
-        echo "⚠️  Warning: Cannot connect to Redis. Celery workers may not work properly."
-        echo "   Make sure Redis is running: redis-server"
-        echo "   Continuing anyway..."
+    # Check RabbitMQ connection if configured
+    if [ -n "$RABBITMQ_HOST" ]; then
+        echo "🔍 Checking RabbitMQ connection..."
+        echo "   Host: $RABBITMQ_HOST"
+        echo "   Port: ${RABBITMQ_PORT:-5672}"
+        echo "   User: ${RABBITMQ_USER:-superset}"
+        
+        # Test RabbitMQ connection
+        if python -c "
+import os
+import sys
+import socket
+
+def test_rabbitmq_connection():
+    try:
+        import pika
+    except ImportError:
+        print('⚠️  Warning: pika library not installed. Cannot test RabbitMQ connection.')
+        print('   Install with: pip install pika')
+        print('   Continuing without connection test...')
+        return 0  # Don't fail, just warn
+    
+    host = os.getenv('RABBITMQ_HOST', 'localhost')
+    port = int(os.getenv('RABBITMQ_PORT', '5672'))
+    user = os.getenv('RABBITMQ_USER', 'superset')
+    password = os.getenv('RABBITMQ_PASSWORD', '')
+    vhost = os.getenv('RABBITMQ_VHOST', '/')
+    
+    # First, test if port is reachable
+    print(f'🔍 Testing connection to {host}:{port}...')
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(5)
+        result = sock.connect_ex((host, port))
+        sock.close()
+        if result != 0:
+            print(f'❌ Cannot reach {host}:{port} - connection refused or host unreachable')
+            print('   Please check:')
+            print('   - Is RabbitMQ running? (rabbitmq-server or docker run rabbitmq)')
+            print('   - Is the port correct? (5672 for AMQP, not 15672 for Management UI)')
+            print('   - Is the host correct? (localhost for local, or actual hostname/IP)')
+            return 0  # Don't fail, let Celery try
+        print(f'✅ Port {port} is reachable')
+    except Exception as e:
+        print(f'⚠️  Socket test failed: {e}')
+        print('   Continuing with pika connection test...')
+    
+    # Try to connect with pika
+    print(f'🔍 Attempting RabbitMQ connection...')
+    print(f'   Host: {host}')
+    print(f'   Port: {port}')
+    print(f'   User: {user}')
+    print(f'   VHost: {vhost}')
+    
+    try:
+        # For localhost, disable SSL/TLS (most local setups don't use SSL)
+        # Add heartbeat to keep connection alive
+        connection = pika.BlockingConnection(
+            pika.ConnectionParameters(
+                host=host,
+                port=port,
+                credentials=pika.PlainCredentials(user, password),
+                virtual_host=vhost,
+                connection_attempts=3,
+                retry_delay=2,
+                socket_timeout=10,
+                blocked_connection_timeout=10,
+                heartbeat=600,  # 10 minutes heartbeat
+                # Disable SSL for localhost (most local RabbitMQ setups don't use SSL)
+                ssl_options=None
+            )
+        )
+        print('✅ Successfully connected to RabbitMQ')
+        # Test if we can access server properties
+        try:
+            channel = connection.channel()
+            channel.queue_declare(queue='test_connection_queue', durable=False, auto_delete=True)
+            channel.queue_delete(queue='test_connection_queue')
+            print('✅ Successfully tested queue operations')
+        except Exception as queue_err:
+            print(f'⚠️  Queue test failed (but connection works): {queue_err}')
+        connection.close()
+        return 0  # Success
+    except pika.exceptions.ProbableAuthenticationError as auth_err:
+        print(f'❌ Authentication failed: {auth_err}')
+        print('   Please check:')
+        print('   - RABBITMQ_USER is correct')
+        print('   - RABBITMQ_PASSWORD is correct')
+        print('   - User has permissions for the virtual host')
+        return 0  # Don't fail, let Celery try
+    except pika.exceptions.ProbableAccessDeniedError as access_err:
+        print(f'❌ Access denied: {access_err}')
+        print('   Please check:')
+        print('   - Virtual host exists: rabbitmqctl list_vhosts')
+        print('   - User has permissions: rabbitmqctl list_permissions -p {vhost}')
+        return 0  # Don't fail, let Celery try
+    except pika.exceptions.StreamLostError as stream_err:
+        print(f'❌ Connection lost: {stream_err}')
+        print('   This usually means:')
+        print('   - Connection was established but immediately closed')
+        print('   - SSL/TLS mismatch (try disabling SSL for localhost)')
+        print('   - RabbitMQ server closed the connection')
+        print('   - Check RabbitMQ logs: rabbitmqctl status or docker logs <container>')
+        return 0  # Don't fail, let Celery try
+    except Exception as e:
+        print(f'⚠️  Warning: Cannot connect to RabbitMQ: {type(e).__name__}: {e}')
+        print('   This may be due to:')
+        print('   - RABBITMQ_HOST is incorrect or unreachable')
+        print('   - RABBITMQ_PORT is 5672 (not 15672 for Management UI)')
+        print('   - RABBITMQ_USER and RABBITMQ_PASSWORD are incorrect')
+        print('   - Password contains special characters (auto-encoded in AMQP URL)')
+        print('   - RabbitMQ is not accessible from this machine')
+        print('   - SSL/TLS configuration mismatch')
+        print('   Continuing anyway - Celery will attempt to connect on startup...')
+        return 0  # Don't fail, let Celery try
+
+sys.exit(test_rabbitmq_connection())
+" 2>&1; then
+            echo "✅ RabbitMQ connection verified"
+        else
+            echo "⚠️  RabbitMQ connection test had issues (see above)"
+            echo "   Celery will attempt to connect on startup."
+            echo "   If connection fails, check the error messages above."
+        fi
+    else
+        echo "⚠️  Warning: RABBITMQ_HOST not set. Celery will use fallback broker (Redis/KVRocks)."
+        echo "   To use RabbitMQ, set: export RABBITMQ_HOST=rabbitmq.queue-system.svc.cluster.local"
     fi
     
+    # Check if Redis is accessible (for result backend)
+    if ! python -c "import redis; import os; r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', '6379'))); r.ping()" 2>/dev/null; then
+        echo "⚠️  Warning: Cannot connect to Redis. Celery result backend may not work properly."
+        echo "   Make sure Redis is running: redis-server"
+        echo "   Continuing anyway..."
+    else
+        echo "✅ Redis connection verified (for result backend)"
+    fi
+    
+    # Display broker configuration
+    echo ""
+    echo "📋 Celery Configuration:"
+    if [ -n "$RABBITMQ_HOST" ]; then
+        echo "   Broker: RabbitMQ (amqp://${RABBITMQ_USER:-superset}@${RABBITMQ_HOST}:${RABBITMQ_PORT:-5672}${RABBITMQ_VHOST:-/})"
+    elif [ -n "$CELERY_REDIS_HOST" ]; then
+        echo "   Broker: Redis (redis://${CELERY_REDIS_HOST}:${CELERY_REDIS_PORT:-6379}/0)"
+    else
+        echo "   Broker: Redis/KVRocks (redis://${REDIS_HOST:-localhost}:${REDIS_PORT:-6379}/0)"
+        echo "   ⚠️  Warning: Using KVRocks as broker may cause NOSCRIPT errors"
+    fi
+    echo "   Result Backend: Redis (redis://${REDIS_HOST:-localhost}:${REDIS_PORT:-6379}/1)"
+    echo ""
+    
     # Start Celery worker
-    echo "Starting Celery worker (4 concurrent tasks)..."
+    # Make concurrency configurable via CELERY_CONCURRENCY env var (default: 4)
+    CELERY_CONCURRENCY=${CELERY_CONCURRENCY:-4}
+    echo "🚀 Starting Celery worker (${CELERY_CONCURRENCY} concurrent tasks)..."
+    if [ -n "$RABBITMQ_HOST" ]; then
+        echo "   Using RabbitMQ broker: $RABBITMQ_HOST:${RABBITMQ_PORT:-5672}"
+    fi
+    echo "   💡 Tip: Set CELERY_CONCURRENCY env var to adjust worker count (e.g., export CELERY_CONCURRENCY=8)"
+    
     if celery --app=superset.tasks.celery_app:app worker \
         --pool=prefork \
         -O fair \
-        -c 4 \
+        -c ${CELERY_CONCURRENCY} \
         --loglevel=info \
         --logfile=celery_worker.log \
         --detach 2>/dev/null; then
         echo "✅ Celery worker started in detached mode"
         # Try to get PID from log or process
-        sleep 1
+        sleep 2
         CELERY_WORKER_PID=$(pgrep -f "celery.*worker" | head -1) || CELERY_WORKER_PID=""
     else
         # Fallback to background process
         celery --app=superset.tasks.celery_app:app worker \
             --pool=prefork \
             -O fair \
-            -c 4 \
+            -c ${CELERY_CONCURRENCY} \
             --loglevel=info > celery_worker.log 2>&1 &
         CELERY_WORKER_PID=$!
+        sleep 2
     fi
     
     # Start Celery Beat for scheduled tasks (reports, alerts, etc.)
-    echo "Starting Celery Beat for scheduled tasks..."
+    echo "🚀 Starting Celery Beat for scheduled tasks..."
+    if [ -n "$RABBITMQ_HOST" ]; then
+        echo "   Using RabbitMQ broker: $RABBITMQ_HOST:${RABBITMQ_PORT:-5672}"
+    fi
+    
     if celery --app=superset.tasks.celery_app:app beat \
         --loglevel=info \
         --logfile=celery_beat.log \
         --detach 2>/dev/null; then
         echo "✅ Celery Beat started in detached mode"
-        sleep 1
+        sleep 2
         CELERY_BEAT_PID=$(pgrep -f "celery.*beat" | head -1) || CELERY_BEAT_PID=""
     else
         # Fallback to background process
         celery --app=superset.tasks.celery_app:app beat \
             --loglevel=info > celery_beat.log 2>&1 &
         CELERY_BEAT_PID=$!
+        sleep 2
     fi
     
-    sleep 2  # Give workers time to start
+    sleep 3  # Give workers time to start and connect
     
     # Check if workers started successfully
     if [ -n "$CELERY_WORKER_PID" ] && ps -p $CELERY_WORKER_PID > /dev/null 2>&1 || pgrep -f "celery.*worker" > /dev/null; then
-        echo "✅ Celery worker started successfully (PID: ${CELERY_WORKER_PID:-$(pgrep -f 'celery.*worker' | head -1)})"
+        WORKER_PID=${CELERY_WORKER_PID:-$(pgrep -f 'celery.*worker' | head -1)}
+        echo "✅ Celery worker started successfully (PID: $WORKER_PID)"
+        
+        # Check if worker is connected to broker
+        sleep 1
+        if tail -n 20 celery_worker.log 2>/dev/null | grep -q "connected\|ready\|broker"; then
+            echo "   ✅ Worker connected to broker"
+        else
+            echo "   ⚠️  Checking worker connection status..."
+            if tail -n 50 celery_worker.log 2>/dev/null | grep -qi "error\|failed\|connection"; then
+                echo "   ❌ Worker connection errors detected. Check logs: celery_worker.log"
+            fi
+        fi
     else
-        echo "⚠️  Warning: Celery worker may not have started. Check logs: celery_worker.log"
+        echo "❌ Error: Celery worker failed to start. Check logs: celery_worker.log"
+        if [ -f "celery_worker.log" ]; then
+            echo "   Last 10 lines of celery_worker.log:"
+            tail -n 10 celery_worker.log | sed 's/^/   /'
+        fi
     fi
     
     if [ -n "$CELERY_BEAT_PID" ] && ps -p $CELERY_BEAT_PID > /dev/null 2>&1 || pgrep -f "celery.*beat" > /dev/null; then
-        echo "✅ Celery Beat started successfully (PID: ${CELERY_BEAT_PID:-$(pgrep -f 'celery.*beat' | head -1)})"
+        BEAT_PID=${CELERY_BEAT_PID:-$(pgrep -f 'celery.*beat' | head -1)}
+        echo "✅ Celery Beat started successfully (PID: $BEAT_PID)"
+        
+        # Check if beat is connected to broker
+        sleep 1
+        if tail -n 20 celery_beat.log 2>/dev/null | grep -q "connected\|ready\|broker"; then
+            echo "   ✅ Beat connected to broker"
+        else
+            echo "   ⚠️  Checking beat connection status..."
+            if tail -n 50 celery_beat.log 2>/dev/null | grep -qi "error\|failed\|connection"; then
+                echo "   ❌ Beat connection errors detected. Check logs: celery_beat.log"
+            fi
+        fi
     else
-        echo "⚠️  Warning: Celery Beat may not have started. Check logs: celery_beat.log"
+        echo "❌ Error: Celery Beat failed to start. Check logs: celery_beat.log"
+        if [ -f "celery_beat.log" ]; then
+            echo "   Last 10 lines of celery_beat.log:"
+            tail -n 10 celery_beat.log | sed 's/^/   /'
+        fi
     fi
     
+    echo ""
+    echo "💡 Tips:"
+    echo "   - View worker logs: tail -f celery_worker.log"
+    echo "   - View beat logs: tail -f celery_beat.log"
+    if [ -n "$RABBITMQ_HOST" ]; then
+        echo "   - Check RabbitMQ queues: http://${RABBITMQ_HOST}:15672 (Management UI)"
+        echo "   - Queues will appear automatically when tasks are sent"
+    fi
     echo ""
 }
 

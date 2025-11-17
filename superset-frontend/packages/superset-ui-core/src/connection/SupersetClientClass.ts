@@ -251,14 +251,15 @@ export default class SupersetClientClass {
         pathname: urlObj.pathname,
         basePath: this.basePath,
       });
-    } else if (isApiCall) {
-      console.log('✅ API Call:', {
-        method: rest.method || 'GET',
-        endpoint: endpoint || url,
-        url: finalUrl,
-        hasInsightsPrefix,
-      });
     }
+    // else if (isApiCall) {
+    //   console.log('✅ API Call:', {
+    //     method: rest.method || 'GET',
+    //     endpoint: endpoint || url,
+    //     url: finalUrl,
+    //     hasInsightsPrefix,
+    //   });
+    // }
     
     return callApiAndParseWithTimeout({
       ...rest,
@@ -343,7 +344,7 @@ export default class SupersetClientClass {
           const pathWithPrefix = `${this.basePath}/${pathWithoutLeadingSlash}`.replace(/\/+/g, '/');
           urlObj.pathname = pathWithPrefix;
           const finalUrl = urlObj.toString();
-          console.log('🌐 getUrl (full URL with basePath):', { originalUrl: url, basePath: this.basePath, finalUrl });
+          // console.log('🌐 getUrl (full URL with basePath):', { originalUrl: url, basePath: this.basePath, finalUrl });
           return finalUrl;
         }
         // If different origin or no basePath, return as-is
@@ -382,13 +383,13 @@ export default class SupersetClientClass {
       });
     }
     
-    console.log('🌐 getUrl:', { 
-      endpoint, 
-      basePath: this.basePath, 
-      cleanPath, 
-      finalUrl,
-      hasInsightsPrefix: hasInsightsPrefix || cleanPath.startsWith('/insights'),
-    });
+    // console.log('🌐 getUrl:', { 
+    //   endpoint, 
+    //   basePath: this.basePath, 
+    //   cleanPath, 
+    //   finalUrl,
+    //   hasInsightsPrefix: hasInsightsPrefix || cleanPath.startsWith('/insights'),
+    // });
     return finalUrl;
   }
 }

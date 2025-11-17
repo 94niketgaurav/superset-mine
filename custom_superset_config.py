@@ -1,6 +1,7 @@
 import logging
 import os
-
+from urllib.parse import quote
+from celery.schedules import crontab
 from flask_caching.backends.rediscache import RedisCache
 from superset.config import *
 
@@ -15,6 +16,42 @@ if not logging.getLogger().handlers:
 # Flask app initialization hook for request logging
 def FLASK_APP_MUTATOR(app):
     """Mutator function to add request logging and URL fixing"""
+    
+    # Rate limiting is disabled (RATELIMIT_ENABLED = False)
+    # This prevents NOSCRIPT errors with KVRocks which doesn't support Lua scripts
+    # Flask-Limiter will still be initialized but won't enforce any rate limits
+    try:
+        limiter = getattr(app, 'limiter', None)
+        if limiter:
+            # Check if rate limiting is actually disabled
+            if not getattr(app.config, 'RATELIMIT_ENABLED', True):
+                logging.info("✅ Rate limiting is disabled (RATELIMIT_ENABLED = False)")
+            else:
+                logging.warning("⚠️  Rate limiting is enabled but KVRocks doesn't support Lua scripts")
+    except Exception as e:
+        # Don't fail if we can't check limiter
+        logging.debug(f"Could not check Flask-Limiter status: {e}")
+    
+    # Note: Health endpoint exemption is not needed since rate limiting is disabled
+    # But we keep this code in case rate limiting is re-enabled in the future
+    # This is safe and won't cause any issues even with rate limiting disabled
+    try:
+        from flask import request
+        
+        @app.before_request
+        def exempt_health_from_rate_limiting():
+            """Exempt health endpoints from rate limiting (if enabled)"""
+            # Only set flag if rate limiting is actually enabled
+            if getattr(app.config, 'RATELIMIT_ENABLED', False):
+                path = request.path
+                # Exempt /health and /insights/health endpoints
+                if path in ['/health', '/insights/health'] or path.endswith('/health'):
+                    # Temporarily disable rate limiting for this request
+                    # Flask-Limiter checks this via decorators, so we need to set a flag
+                    request._rate_limit_exempt = True
+    except Exception as e:
+        # Don't fail if we can't configure exemption - rate limiting is disabled anyway
+        logging.debug(f"Could not configure health endpoint exemption: {e}")
     
     @app.before_request
     def log_incoming_requests():
@@ -50,8 +87,8 @@ def FLASK_APP_MUTATOR(app):
                     f"{method} {path} (Full URL: {full_url})"
                 )
             # Don't log successful API calls to reduce noise - they're working correctly
-        # Log all requests in debug mode
-        elif logging.getLogger().isEnabledFor(logging.DEBUG):
+        # Skip logging health endpoint and static files (too noisy)
+        elif not path.endswith('/health') and not path.startswith('/static/') and logging.getLogger().isEnabledFor(logging.DEBUG):
             logging.debug(f"Request: {method} {path}")
 
     @app.after_request
@@ -235,83 +272,100 @@ if DATABASE_PASSWORD and DATABASE_PORT and DATABASE_HOST:
 # ========================
 # REDIS CONFIGURATION
 # ========================
-REDIS_HOST = os.getenv("REDIS_HOST")
-REDIS_PORT = os.getenv("REDIS_PORT")
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = os.getenv("REDIS_PORT", "6379")
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
 
 # ========================
-# CELERY CONFIGURATION (for async queries)
+# FLASK-LIMITER CONFIGURATION (Rate Limiting)
 # ========================
-# Celery is required for GLOBAL_ASYNC_QUERIES to work
+# Rate limiting is DISABLED to avoid NOSCRIPT errors with KVRocks
+# KVRocks does NOT support Lua scripts, which Flask-Limiter requires for Redis storage
 # 
-# IMPORTANT: If using KVRocks (which has limited Lua script support), you have two options:
-# 1. Use RabbitMQ as broker (recommended) - no Lua scripts needed
-# 2. Use a separate Redis instance for Celery (with full Lua support)
-# 
-# KVRocks cannot reliably be used as Celery broker due to NOSCRIPT errors.
-# See KVROCKS_CELERY_SOLUTION.md for details.
-from celery.schedules import crontab
+# To re-enable rate limiting in the future:
+# 1. Set RATELIMIT_ENABLED = True
+# 2. Set AUTH_RATE_LIMITED = True
+# 3. Use a real Redis instance (not KVRocks) that supports Lua scripts, OR
+# 4. Use in-memory storage (works for single-instance deployments only)
+#
+# Disable rate limiting completely
+RATELIMIT_ENABLED = False
+AUTH_RATE_LIMITED = False
+# Do not set RATELIMIT_STORAGE_URI - rate limiting is disabled
+
+# Read environment variables (not class attributes)
+_rabbitmq_host = os.getenv("RABBITMQ_HOST")
+_rabbitmq_port = os.getenv("RABBITMQ_PORT")
+_rabbitmq_user = os.getenv("RABBITMQ_USER")
+_rabbitmq_password = os.getenv("RABBITMQ_PASSWORD")
+_rabbitmq_vhost = os.getenv("RABBITMQ_VHOST", "/")
+
+# Option 2: Use separate Redis instance for Celery (if you can deploy one)
+_celery_redis_host = os.getenv("CELERY_REDIS_HOST")  # Separate Redis for Celery
+_celery_redis_port = os.getenv("CELERY_REDIS_PORT", "6379")
+_celery_redis_password = os.getenv("CELERY_REDIS_PASSWORD", "")
+
+# Determine broker_url and result_backend based on available options
+# Priority: RabbitMQ > Separate Redis > KVRocks (with warnings)
+if _rabbitmq_host:
+    # Option 1: Use RabbitMQ as broker (recommended for KVRocks users)
+    # RabbitMQ doesn't require Lua scripts, so it works with any Redis-compatible cache
+    # IMPORTANT: URL-encode username and password to handle special characters (e.g., dots, @, etc.)
+    if _rabbitmq_password:
+        # URL-encode username and password to handle special characters like dots, @, etc.
+        encoded_user = quote(_rabbitmq_user, safe='')
+        encoded_password = quote(_rabbitmq_password, safe='')
+        _broker_url = f"amqp://{encoded_user}:{encoded_password}@{_rabbitmq_host}:{_rabbitmq_port}{_rabbitmq_vhost}"
+    else:
+        encoded_user = quote(_rabbitmq_user, safe='')
+        _broker_url = f"amqp://{encoded_user}@{_rabbitmq_host}:{_rabbitmq_port}{_rabbitmq_vhost}"
+    # Use KVRocks for result backend (simple key-value, no Lua needed)
+    _redis_password = os.getenv("REDIS_PASSWORD", "")
+    if _redis_password:
+        _result_backend = f"redis://:{_redis_password}@{REDIS_HOST}:{REDIS_PORT}/1"
+    else:
+        _result_backend = f"redis://{REDIS_HOST}:{REDIS_PORT}/1"
+elif _celery_redis_host:
+    # Option 2: Use separate Redis instance for Celery (with full Lua support)
+    if _celery_redis_password:
+        _broker_url = f"redis://:{_celery_redis_password}@{_celery_redis_host}:{_celery_redis_port}/0"
+        _result_backend = f"redis://:{_celery_redis_password}@{_celery_redis_host}:{_celery_redis_port}/0"
+    else:
+        _broker_url = f"redis://{_celery_redis_host}:{_celery_redis_port}/0"
+        _result_backend = f"redis://{_celery_redis_host}:{_celery_redis_port}/0"
+else:
+    # Fallback: Use KVRocks (will have NOSCRIPT errors - NOT RECOMMENDED)
+    import warnings
+    warnings.warn(
+        "Using KVRocks as Celery broker. KVRocks has limited Lua script support, "
+        "which will cause NOSCRIPT errors. Consider using RabbitMQ or a separate Redis instance. "
+        "See KVROCKS_CELERY_SOLUTION.md for details.",
+        UserWarning,
+        stacklevel=2
+    )
+    _redis_password = os.getenv("REDIS_PASSWORD", "")
+    if _redis_password:
+        _broker_url = f"redis://:{_redis_password}@{REDIS_HOST}:{REDIS_PORT}/0"
+        _result_backend = f"redis://:{_redis_password}@{REDIS_HOST}:{REDIS_PORT}/0"
+    else:
+        _broker_url = f"redis://{REDIS_HOST}:{REDIS_PORT}/0"
+        _result_backend = f"redis://{REDIS_HOST}:{REDIS_PORT}/0"
 
 
 class CeleryConfig:
-    # Option 1: Use RabbitMQ as broker (recommended for KVRocks users)
-    # RabbitMQ doesn't require Lua scripts, so it works with any Redis-compatible cache
-    RABBITMQ_HOST = os.getenv("RABBITMQ_HOST")
-    RABBITMQ_PORT = os.getenv("RABBITMQ_PORT", "5672")
-    RABBITMQ_USER = os.getenv("RABBITMQ_USER", "superset")
-    RABBITMQ_PASSWORD = os.getenv("RABBITMQ_PASSWORD", "")
-    RABBITMQ_VHOST = os.getenv("RABBITMQ_VHOST", "/")
-    
-    # Option 2: Use separate Redis instance for Celery (if you can deploy one)
-    CELERY_REDIS_HOST = os.getenv("CELERY_REDIS_HOST")  # Separate Redis for Celery
-    CELERY_REDIS_PORT = os.getenv("CELERY_REDIS_PORT", "6379")
-    CELERY_REDIS_PASSWORD = os.getenv("CELERY_REDIS_PASSWORD", "")
-    
-    # Determine which broker to use
-    # Priority: RabbitMQ > Separate Redis > KVRocks (with warnings)
-    if RABBITMQ_HOST:
-        # Use RabbitMQ as broker (no Lua scripts needed)
-        if RABBITMQ_PASSWORD:
-            broker_url = f"amqp://{RABBITMQ_USER}:{RABBITMQ_PASSWORD}@{RABBITMQ_HOST}:{RABBITMQ_PORT}{RABBITMQ_VHOST}"
-        else:
-            broker_url = f"amqp://{RABBITMQ_USER}@{RABBITMQ_HOST}:{RABBITMQ_PORT}{RABBITMQ_VHOST}"
-        # Use KVRocks for result backend (simple key-value, no Lua needed)
-        redis_password = os.getenv("REDIS_PASSWORD", "")
-        if redis_password:
-            result_backend = f"redis://:{redis_password}@{REDIS_HOST}:{REDIS_PORT}/1"
-        else:
-            result_backend = f"redis://{REDIS_HOST}:{REDIS_PORT}/1"
-    elif CELERY_REDIS_HOST:
-        # Use separate Redis instance for Celery (with full Lua support)
-        if CELERY_REDIS_PASSWORD:
-            broker_url = f"redis://:{CELERY_REDIS_PASSWORD}@{CELERY_REDIS_HOST}:{CELERY_REDIS_PORT}/0"
-            result_backend = f"redis://:{CELERY_REDIS_PASSWORD}@{CELERY_REDIS_HOST}:{CELERY_REDIS_PORT}/0"
-        else:
-            broker_url = f"redis://{CELERY_REDIS_HOST}:{CELERY_REDIS_PORT}/0"
-            result_backend = f"redis://{CELERY_REDIS_HOST}:{CELERY_REDIS_PORT}/0"
-    else:
-        # Fallback: Use KVRocks (will have NOSCRIPT errors - NOT RECOMMENDED)
-        import warnings
-        warnings.warn(
-            "Using KVRocks as Celery broker. KVRocks has limited Lua script support, "
-            "which will cause NOSCRIPT errors. Consider using RabbitMQ or a separate Redis instance. "
-            "See KVROCKS_CELERY_SOLUTION.md for details.",
-            UserWarning
-        )
-        redis_password = os.getenv("REDIS_PASSWORD", "")
-        if redis_password:
-            broker_url = f"redis://:{redis_password}@{REDIS_HOST}:{REDIS_PORT}/0"
-            result_backend = f"redis://:{redis_password}@{REDIS_HOST}:{REDIS_PORT}/0"
-        else:
-            broker_url = f"redis://{REDIS_HOST}:{REDIS_PORT}/0"
-            result_backend = f"redis://{REDIS_HOST}:{REDIS_PORT}/0"
+    # IMPORTANT: Only valid Celery configuration attributes should be class attributes
+    # broker_url and result_backend are computed above and assigned here
+    broker_url = _broker_url
+    result_backend = _result_backend
 
     # Import tasks that Celery workers need to execute
-    # Note: async_queries tasks are auto-discovered via celery_app.task decorator
+    # CRITICAL: Must explicitly import async_queries module for tasks to be registered
     imports = (
         "superset.sql_lab",
         "superset.tasks.scheduler",
         "superset.tasks.thumbnails",
         "superset.tasks.cache",
+        "superset.tasks.async_queries",  # Required for async chart/dashboard queries
     )
 
     # Worker configuration
@@ -319,14 +373,14 @@ class CeleryConfig:
     task_acks_late = True  # Acknowledge tasks after completion (safer)
 
     # Transport options
-    # For RabbitMQ: These options are ignored (RabbitMQ uses AMQP protocol)
+    # For RabbitMQ: Some options are used (heartbeat, connection pooling)
     # For Redis: These help with Lua script compatibility (but KVRocks still won't work reliably)
     # The NOSCRIPT error occurs when using KVRocks because it has limited Lua script support
     broker_transport_options = {
         "visibility_timeout": 3600,  # 1 hour
         "retry_policy": {
-            "timeout": 5.0,
-            "max_retries": 3,
+            "timeout": 10.0,  # Increased from 5.0 for unstable connections
+            "max_retries": 5,  # Increased from 3 for unstable connections
         },
         "health_check_interval": 30,
         "socket_keepalive": True,
@@ -336,11 +390,15 @@ class CeleryConfig:
             "retry_on_timeout": True,
             "health_check_interval": 30,
             "decode_responses": False,  # Keep binary responses for compatibility
+            "socket_connect_timeout": 30,  # 30 seconds for initial connection
+            "socket_timeout": 30,  # 30 seconds for socket operations
         },
         # Limit connections to avoid script caching issues across pools
         "max_connections": 10,
         # Ensure kombu uses a single connection for script operations
         "single_client": False,  # Allow multiple clients but share script cache
+        # RabbitMQ-specific: heartbeat to keep connection alive
+        "heartbeat": 600,  # 10 minutes heartbeat (for RabbitMQ)
     }
     
     # Result backend options (same as broker for consistency)
@@ -367,23 +425,39 @@ class CeleryConfig:
     
     # Broker connection retry settings
     # This helps when Redis is temporarily unavailable or scripts need reloading
+    # Also helps with RabbitMQ connection stability (especially through tunnels/proxies)
     broker_connection_retry = True
     broker_connection_retry_on_startup = True  # Retry on startup (important for script loading)
-    broker_connection_max_retries = 10
+    broker_connection_max_retries = 20  # Increased retries for unstable connections (tunnels, proxies)
+    broker_connection_retry_delay = 3.0  # Wait 3 seconds between retries (increased for stability)
     
-    # Additional workaround for NOSCRIPT errors
+    # Additional workaround for NOSCRIPT errors (Redis-specific)
     # Force kombu to use a fresh connection pool that will load scripts
     # This helps when Redis was restarted and scripts were cleared
-    broker_connection_retry_delay = 2.0  # Wait 2 seconds between retries
     broker_pool_limit = 10  # Limit connection pool size
+    
+    # Connection timeout settings (important for RabbitMQ)
+    # These help prevent timeout errors when connecting to RabbitMQ
+    broker_connection_timeout = 30  # 30 seconds timeout for initial connection
+    
+    # RabbitMQ-specific connection settings
+    # These help with unstable connections (e.g., through tunnels, proxies, cloudflared)
+    broker_heartbeat = 600  # 10 minutes heartbeat to keep connection alive
 
-    # Task rate limiting
+    # Task rate limiting and time limits
     task_annotations = {
         "sql_lab.get_sql_results": {
             "rate_limit": "100/s",
         },
         "load_chart_data_into_cache": {
             "rate_limit": "10/s",  # Limit chart data queries
+            "soft_time_limit": 600,  # 10 minutes soft timeout
+            "time_limit": 660,  # 11 minutes hard timeout
+        },
+        "load_explore_json_into_cache": {
+            "rate_limit": "10/s",  # Limit explore queries
+            "soft_time_limit": 600,  # 10 minutes soft timeout
+            "time_limit": 660,  # 11 minutes hard timeout
         },
     }
 
@@ -542,7 +616,10 @@ FEATURE_FLAGS = {
     "EMBEDDABLE_CHARTS": True,
     "EMBEDDED_SUPERSET_DEBUG": True,
     "DASHBOARD_NATIVE_FILTERS": True,
-    "GLOBAL_ASYNC_QUERIES": True,  # Enable async queries for better performance on long-running queries
+    # GLOBAL_ASYNC_QUERIES: Controls async execution for chart/dashboard queries
+    # Set to False to force all chart queries to run synchronously
+    # SQL Lab queries are controlled by database.allow_run_async setting (per database)
+    "GLOBAL_ASYNC_QUERIES": os.getenv("GLOBAL_ASYNC_QUERIES", "True").lower() == "true",  # Enable/disable via env var
     "ENABLE_TEMPLATE_PROCESSING": True,
     
     # Drill-to-detail and interaction features
@@ -597,16 +674,32 @@ GLOBAL_ASYNC_QUERIES_POLLING_DELAY = int(os.getenv("GLOBAL_ASYNC_QUERIES_POLLING
 # For production: Use wss:// with your domain
 # For local dev: Use ws:// with localhost (NOT 127.0.0.1) to ensure cookies are sent
 # Cookies set from localhost won't be sent to 127.0.0.1 (different origin)
-websocket_host = os.getenv("WEBSOCKET_HOST", "localhost")
-websocket_port = os.getenv("WEBSOCKET_PORT", "8080")
-websocket_protocol = os.getenv("WEBSOCKET_PROTOCOL", "ws")  # Use "wss" for HTTPS in production
 
-# Construct WebSocket URL with /insights prefix
-# Note: Remove trailing slash as WebSocket connections work better without it
-GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL = os.getenv(
-    "GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL",
-    f"{websocket_protocol}://{websocket_host}:{websocket_port}/insights"
-)
+# If GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL is explicitly set, use it
+if os.getenv("GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL"):
+    GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL = os.getenv("GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL")
+else:
+    # Auto-detect from environment or use defaults
+    websocket_host = os.getenv("WEBSOCKET_HOST")
+    websocket_port = os.getenv("WEBSOCKET_PORT", "8080")
+    
+    # Determine protocol: use wss for HTTPS, ws for HTTP
+    # Check if we're in production (HTTPS) by looking at SUPERSET_WEBSERVER_PROTOCOL or environment
+    websocket_protocol = os.getenv("WEBSOCKET_PROTOCOL")
+    if not websocket_protocol:
+        # Auto-detect: if SUPERSET_WEBSERVER_PROTOCOL is https, use wss
+        if os.getenv("SUPERSET_WEBSERVER_PROTOCOL", "").lower() == "https":
+            websocket_protocol = "wss"
+        else:
+            websocket_protocol = "ws"
+    
+    # If host is not set, try to detect from SUPERSET_WEBSERVER_DOMAIN or use localhost
+    if not websocket_host:
+        websocket_host = os.getenv("SUPERSET_WEBSERVER_DOMAIN") or os.getenv("WEBSOCKET_HOST", "localhost")
+    
+    # Construct WebSocket URL with /insights prefix
+    # Note: Remove trailing slash as WebSocket connections work better without it
+    GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL = f"{websocket_protocol}://{websocket_host}:{websocket_port}/insights"
 
 # CORS for iframe embedding
 ENABLE_CORS = True
@@ -695,11 +788,90 @@ def extend_secret_to_32_bytes(secret: str) -> str:
     return extended
 
 # Custom encrypted field adapter using the staging decryption key
+import base64
+import logging
 from typing import Any, Optional
 
 from sqlalchemy import TypeDecorator
 
 from superset.utils.encrypt import AbstractEncryptedFieldAdapter, EncryptedType
+
+_encryption_logger = logging.getLogger(__name__)
+
+
+class MultiKeyEncryptedType(EncryptedType):
+    """
+    Custom EncryptedType that tries multiple key formats for decryption.
+    This handles cases where the database was encrypted with:
+    - Base64 string key (as-is)
+    - Base64 string key (decoded to bytes)
+    - Raw string key
+    """
+    
+    def __init__(self, *args, key, **kwargs):
+        # Store the original key
+        self._original_key = key
+        # Try to determine the correct key format
+        # First, try the key as-is (for base64 keys that should be used directly)
+        # Then try decoded version if it's base64
+        self._decryption_keys = [key]
+        
+        # If key looks like base64, also try decoded version
+        if key and (key.endswith('=') or key.endswith('==')):
+            try:
+                decoded_bytes = base64.b64decode(key, validate=True)
+                # Try latin1 encoding (preserves all bytes)
+                decoded_latin1 = decoded_bytes.decode('latin1')
+                self._decryption_keys.append(decoded_latin1)
+                _encryption_logger.debug(
+                    f"Added decoded base64 key variant (latin1, {len(decoded_bytes)} bytes)"
+                )
+            except Exception:
+                pass
+        
+        # Initialize with the first key (will try others on decrypt failure)
+        super().__init__(*args, key=key, **kwargs)
+    
+    def process_result_value(self, value, dialect):
+        """Override to try multiple keys if decryption fails"""
+        if value is None:
+            return None
+        
+        # Try each key variant
+        last_error = None
+        for key_variant in self._decryption_keys:
+            try:
+                # Temporarily set the key
+                original_key = self.key
+                self.key = key_variant
+                # Try to decrypt
+                result = super().process_result_value(value, dialect)
+                # If successful, restore key and return
+                self.key = original_key
+                if key_variant != self._original_key:
+                    _encryption_logger.debug(
+                        f"Successfully decrypted using key variant "
+                        f"(length={len(key_variant)}, format={'decoded' if key_variant != self._original_key else 'original'})"
+                    )
+                return result
+            except (ValueError, UnicodeDecodeError) as e:
+                last_error = e
+                # Restore original key
+                self.key = self._original_key
+                continue
+            except Exception as e:
+                # For other errors, log and continue
+                last_error = e
+                self.key = self._original_key
+                continue
+        
+        # All keys failed
+        _encryption_logger.error(
+            f"Failed to decrypt with all key variants. "
+            f"Tried {len(self._decryption_keys)} variants. "
+            f"Last error: {type(last_error).__name__}: {str(last_error)[:100]}"
+        )
+        raise ValueError('Invalid decryption key') from last_error
 
 
 class ProductionDecryptionAdapter(AbstractEncryptedFieldAdapter):
@@ -709,9 +881,73 @@ class ProductionDecryptionAdapter(AbstractEncryptedFieldAdapter):
         *args: list[Any],
         **kwargs: Optional[dict[str, Any]],
     ) -> TypeDecorator:
-        # CRITICAL: Use the same encryption key as production
-        # This ensures existing users and encrypted data can be decrypted
-        return EncryptedType(*args, SECRET_KEY, **kwargs)
+
+        production_key = os.getenv("PRODUCTION_SECRET_KEY")
+        secret_key = SECRET_KEY
+        superset_key = os.getenv("SUPERSET_SECRET_KEY")
+        
+        # Get the key (priority: PRODUCTION_SECRET_KEY > SECRET_KEY > SUPERSET_SECRET_KEY)
+        raw_key = production_key or secret_key or superset_key
+        
+        if not raw_key:
+            raise ValueError(
+                "No decryption key found. Set PRODUCTION_SECRET_KEY, SECRET_KEY, "
+                "or SUPERSET_SECRET_KEY environment variable."
+            )
+        
+        # Handle base64-encoded keys
+        # CRITICAL: EncryptedType's AesEngine expects the raw key bytes
+        # The decrypt function base64-decodes the encrypted VALUE, not the KEY
+        # So if the key is base64-encoded, we must decode it to get the raw bytes
+        # Then convert to a string format that EncryptedType can use
+        decryption_key = raw_key
+        is_base64 = False
+        if raw_key.endswith('=') or raw_key.endswith('=='):
+            try:
+                import base64
+                # Validate and decode base64 key to get raw bytes
+                decoded_bytes = base64.b64decode(raw_key, validate=True)
+                # CRITICAL: EncryptedType's AesEngine uses the key directly
+                # The decrypt function base64-decodes the VALUE, not the KEY
+                # So the KEY must be the raw bytes that were used for encryption
+                # EncryptedType constructor expects a string, but internally converts to bytes
+                # Use latin1 encoding to preserve all byte values (0-255) exactly
+                # When EncryptedType uses key.encode('latin1'), we get the original bytes back
+                decryption_key = decoded_bytes.decode('latin1')
+                is_base64 = True
+                _encryption_logger.info(
+                    f"Detected base64-encoded key - decoded to {len(decoded_bytes)} bytes, "
+                    f"converted to latin1 string (preserves all bytes)"
+                )
+            except Exception as e:
+                # Not valid base64, use as regular string
+                _encryption_logger.warning(
+                    f"Key looks like base64 but decode failed: {e}, using as-is"
+                )
+                decryption_key = raw_key
+        
+        # Log key info for debugging (without exposing full key)
+        key_source = (
+            "PRODUCTION_SECRET_KEY"
+            if production_key
+            else "SECRET_KEY"
+            if secret_key
+            else "SUPERSET_SECRET_KEY"
+        )
+        _encryption_logger.info(
+            f"Using {key_source} for decryption "
+            f"(length={len(decryption_key)}, "
+            f"format={'base64' if is_base64 else 'string'}, "
+            f"first_char={decryption_key[0] if decryption_key else 'N/A'}, "
+            f"last_char={decryption_key[-1] if decryption_key else 'N/A'})"
+        )
+        
+        # Use MultiKeyEncryptedType which tries multiple key formats
+        # This handles cases where the database was encrypted with:
+        # - Base64 string as-is
+        # - Base64 string decoded to bytes (latin1)
+        # - Raw string key
+        return MultiKeyEncryptedType(*args, key=decryption_key, **kwargs)
 
 # Use our custom adapter for encrypted fields
 SQLALCHEMY_ENCRYPTED_FIELD_TYPE_ADAPTER = ProductionDecryptionAdapter
@@ -733,6 +969,33 @@ GLOBAL_ASYNC_QUERIES_JWT_COOKIE_SECURE = False  # Set to True in production with
 GLOBAL_ASYNC_QUERIES_JWT_COOKIE_SAMESITE = "Lax"  # Allow cookie to be sent with WebSocket
 GLOBAL_ASYNC_QUERIES_JWT_COOKIE_DOMAIN = None  # None means current domain (works for localhost)
 
+# ========================
+# ASYNC QUERIES CACHE BACKEND (Redis Streams for Event Storage)
+# ========================
+# CRITICAL: This Redis connection is used for async query event streams (xrange/xadd)
+# Must use the same Redis host/port as other Redis configurations
+# KVRocks works for this but has limitations:
+# - KVRocks supports Redis Streams (xadd, xrange) - ✅ Works
+# - KVRocks does NOT support MAXLEN in XADD - ❌ Not supported
+#   Streams will grow unbounded (acceptable for async query events)
+# - KVRocks does NOT support Lua scripts - ✅ Not needed for streams
+GLOBAL_ASYNC_QUERIES_CACHE_BACKEND = {
+    "CACHE_TYPE": "RedisCache",
+    "CACHE_REDIS_HOST": REDIS_HOST,
+    "CACHE_REDIS_PORT": int(REDIS_PORT) if REDIS_PORT else 6379,
+    "CACHE_REDIS_DB": 4,  # Use DB 4 for async query event streams (separate from other caches)
+    "CACHE_DEFAULT_TIMEOUT": 300,
+    "CACHE_REDIS_SSL": False,
+}
+# Add password if set
+if REDIS_PASSWORD:
+    GLOBAL_ASYNC_QUERIES_CACHE_BACKEND["CACHE_REDIS_PASSWORD"] = REDIS_PASSWORD
+
+# Async query stream configuration
+GLOBAL_ASYNC_QUERIES_REDIS_STREAM_PREFIX = "async-events-"
+GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT = 1000
+GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT_FIREHOSE = 10000
+
 # JWT Authentication configuration (optional - enables Bearer token support)
 JWT_ACCESS_TOKEN_EXPIRES = 86400  # 24 Hours
 JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days
@@ -741,15 +1004,30 @@ JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days
 JWT_SECRET_KEY = SECRET_KEY
 JWT_ALGORITHM = "HS256"
 
-WEBDRIVER_BASEURL = os.getenv("WEBDRIVER_BASEURL", "http://superset:8088/insights")
-WEBDRIVER_BASEURL_USER_FRIENDLY = os.getenv("WEBDRIVER_BASEURL_USER_FRIENDLY",WEBDRIVER_BASEURL)
-GUEST_TOKEN_JWT_AUDIENCE = os.getenv("GUEST_TOKEN_JWT_AUDIENCE", "http://superset:8088/insights")
+# WebDriver base URL for screenshot generation
+# Use localhost for local development, or set WEBDRIVER_BASEURL env var for production
+# Must include /insights prefix for proper routing
+SUPERSET_PORT = os.getenv("SUPERSET_PORT", "8088")
+WEBDRIVER_BASEURL = os.getenv(
+    "WEBDRIVER_BASEURL",
+    f"http://localhost:{SUPERSET_PORT}/insights"
+)
+WEBDRIVER_BASEURL_USER_FRIENDLY = os.getenv(
+    "WEBDRIVER_BASEURL_USER_FRIENDLY",
+    WEBDRIVER_BASEURL
+)
+# Guest token JWT audience - use same base URL as WebDriver
+GUEST_TOKEN_JWT_AUDIENCE = os.getenv("GUEST_TOKEN_JWT_AUDIENCE", WEBDRIVER_BASEURL)
+
+FAB_ADD_SECURITY_VIEWS = True  # Required for Flask-AppBuilder security views
+SUPERSET_LOG_VIEW = True  # Required for Superset log viewing endpoint
 # Frontend configuration - ensure the frontend knows about URL prefix
 def bootstrap_overrides(bootstrap_data):
     """
     Add URL prefix information to bootstrap data.
     This function modifies the data that becomes bootstrapData.common.conf in the frontend.
     """
+    from flask import request, has_request_context
     
     # CRITICAL: Set APPLICATION_ROOT - this becomes bootstrapData.common.conf.APPLICATION_ROOT
     # The frontend setupClient.ts reads this and sets it as baseUrl for SupersetClient
@@ -775,11 +1053,69 @@ def bootstrap_overrides(bootstrap_data):
     bootstrap_data["conf"]["SUPERSET_WEBSERVER_TIMEOUT"] = 600
     bootstrap_data["conf"]["ENABLE_CORS"] = True
     
+    # WebSocket URL - CRITICAL: Dynamically set based on actual request domain
+    # This handles multiple domains routing to the same backend (e.g., test7.okjeeves.tech, testinsights.314ecorp.tech)
+    # The frontend reads GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL from bootstrap data
+    
+    # Get the configured WebSocket URL (from config or environment)
+    ws_url = bootstrap_data["conf"].get("GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL", "")
+    
+    # CRITICAL: Detect domain from actual request (for multi-domain support)
+    # This allows different domains to use their own WebSocket URL
+    domain = None
+    protocol = "ws"
+    
+    if has_request_context():
+        # Get domain from actual request (handles multiple domains)
+        request_host = request.host
+        request_scheme = request.scheme
+        
+        # Extract domain from request host (remove port if present)
+        if ":" in request_host:
+            domain = request_host.split(":")[0]
+        else:
+            domain = request_host
+        
+        # Determine protocol: wss for https, ws for http
+        protocol = "wss" if request_scheme == "https" else "ws"
+        
+        print(f"🌐 Detected request domain: {domain}, scheme: {request_scheme}, protocol: {protocol}")
+    
+    # Fallback to environment variable if no request context
+    if not domain:
+        domain = os.getenv("SUPERSET_WEBSERVER_DOMAIN")
+        protocol = "wss" if os.getenv("SUPERSET_WEBSERVER_PROTOCOL", "").lower() == "https" else "ws"
+        
+        # If domain contains a full URL, extract just the domain
+        if domain:
+            domain = domain.replace("https://", "").replace("http://", "").replace("wss://", "").replace("ws://", "")
+            if "/" in domain:
+                domain = domain.split("/")[0]
+            if ":" in domain:
+                domain = domain.split(":")[0]
+    
+    # Construct WebSocket URL dynamically based on request domain
+    if domain and domain != "localhost" and domain != "127.0.0.1":
+        # Use detected/configured domain
+        port = os.getenv("WEBSOCKET_PORT", "8080")
+        ws_url = f"{protocol}://{domain}:{port}/insights"
+        bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL"] = ws_url
+        print(f"🔧 Set WebSocket URL dynamically: {ws_url} (from request domain: {domain})")
+    elif "localhost" in ws_url or "127.0.0.1" in ws_url or not ws_url:
+        # Fallback: use environment or default
+        websocket_host = os.getenv("WEBSOCKET_HOST") or domain or "localhost"
+        websocket_port = os.getenv("WEBSOCKET_PORT", "8080")
+        websocket_protocol = os.getenv("WEBSOCKET_PROTOCOL") or protocol
+        ws_url = f"{websocket_protocol}://{websocket_host}:{websocket_port}/insights"
+        bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL"] = ws_url
+        print(f"🔧 Set WebSocket URL (fallback): {ws_url}")
+    
     # Debug: Log what we're setting (this becomes common.conf in final payload)
     print("🔧 Bootstrap overrides applied (becomes bootstrapData.common.conf):")
     print(f"   APPLICATION_ROOT: {bootstrap_data['conf'].get('APPLICATION_ROOT')}")
     print(f"   SERVER_ROOT: {bootstrap_data['conf'].get('SERVER_ROOT')}")
     print(f"   STATIC_ASSETS_BASE_URL: {bootstrap_data['conf'].get('STATIC_ASSETS_BASE_URL')}")
+    print(f"   GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL: {bootstrap_data['conf'].get('GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL')}")
     
     return bootstrap_data
 
@@ -864,3 +1200,19 @@ api_logger.setLevel(logging.INFO)
 # Suppress common development warnings
 logging.getLogger("sqlalchemy_utils.types.encrypted").setLevel(logging.WARNING)
 logging.getLogger("root").setLevel(logging.ERROR)  # This will hide the LocalProxy warning
+
+# Suppress noisy logs
+logging.getLogger("werkzeug").setLevel(logging.WARNING)  # Reduce werkzeug INFO logs (health endpoint)
+logging.getLogger("superset.stats_logger").setLevel(logging.WARNING)  # Suppress stats_logger DEBUG logs
+
+# Suppress parsedatetime DEBUG logs (date/time parsing library used for time range filters)
+# These logs are verbose and not useful for production
+logging.getLogger("parsedatetime").setLevel(logging.WARNING)  # Suppress DEBUG logs from parsedatetime
+
+# Suppress Selenium/WebDriver errors in Celery logs (thumbnail generation)
+# These errors occur when Firefox/geckodriver is not available in the container
+# They don't affect async queries functionality - thumbnails are optional
+logging.getLogger("selenium").setLevel(logging.ERROR)  # Only show ERROR, suppress WARNING
+logging.getLogger("superset.utils.webdriver").setLevel(logging.ERROR)  # Suppress WebDriver warnings
+logging.getLogger("superset.utils.screenshots").setLevel(logging.ERROR)  # Suppress screenshot warnings
+logging.getLogger("superset.tasks.thumbnails").setLevel(logging.ERROR)  # Suppress thumbnail task warnings

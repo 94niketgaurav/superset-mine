@@ -1,12 +1,102 @@
 #!/bin/bash
+# Version: 2025-11-14 (Updated with async_queries import fix and WebSocket /insights path support)
 set -e
 
 echo "🚀 Starting Superset Combined Pod (Flask + Celery + WebSocket)..."
+echo "📋 Script version: 2025-11-14 (Latest with async_queries fix)"
+echo ""
+
+# ========================
+# Python Environment Check
+# ========================
+echo "🐍 Checking Python environment..."
+PYTHON_VERSION=$(python --version 2>&1 || echo "unknown")
+if echo "$PYTHON_VERSION" | grep -q "Python 3.11"; then
+    echo "✅ Using Python $PYTHON_VERSION in virtual environment"
+else
+    PYTHON_FULL=$(python --version 2>&1 || echo "unknown")
+    echo "⚠️  Python version: $PYTHON_FULL (expected 3.11.x)"
+fi
+
+# Check if we're in a virtual environment
+if [ -n "$VIRTUAL_ENV" ]; then
+    echo "✅ Virtual environment: $VIRTUAL_ENV"
+elif [ -d "/app/.venv" ]; then
+    echo "✅ Virtual environment detected: /app/.venv"
+else
+    echo "ℹ️  No virtual environment detected (running in container)"
+fi
+echo ""
+
+# ========================
+# Environment Variables
+# ========================
+# Load .env.local or .env1.local if it exists (for local development)
+ENV_FILE=""
+if [ -f "/app/.env.local" ]; then
+    ENV_FILE="/app/.env.local"
+elif [ -f ".env.local" ]; then
+    ENV_FILE=".env.local"
+elif [ -f "/app/.env1.local" ]; then
+    ENV_FILE="/app/.env1.local"
+elif [ -f ".env1.local" ]; then
+    ENV_FILE=".env1.local"
+fi
+
+if [ -n "$ENV_FILE" ]; then
+    echo "📋 Loading additional environment variables from $ENV_FILE..."
+    set -a  # automatically export all variables
+    source "$ENV_FILE" 2>/dev/null || true
+    set +a  # turn off automatic export
+    echo "✅ Environment variables loaded from $ENV_FILE"
+else
+    echo "ℹ️  No .env.local or .env1.local file found (using environment variables from container)"
+fi
+echo ""
+
+# ========================
+# SECRET_KEY Check
+# ========================
+if [ -z "$SECRET_KEY" ]; then
+    SECRET_KEY_LENGTH=0
+else
+    SECRET_KEY_LENGTH=${#SECRET_KEY}
+fi
+
+if [ -z "$SECRET_KEY" ] || [ "$SECRET_KEY_LENGTH" -lt 32 ]; then
+    echo "⚠️  Setting fallback SECRET_KEY (32+ bytes required for JWT tokens)"
+    if [ -n "$SECRET_KEY" ]; then
+        echo "   Current SECRET_KEY length: $SECRET_KEY_LENGTH bytes (will be extended to 32 bytes)"
+    else
+        echo "   SECRET_KEY not set (will generate secure fallback)"
+    fi
+else
+    echo "✅ SECRET_KEY configured (${SECRET_KEY_LENGTH} bytes)"
+fi
+echo ""
+
+# ========================
+# RabbitMQ Configuration
+# ========================
+if [ -n "$RABBITMQ_HOST" ]; then
+    echo "✅ RabbitMQ configuration detected:"
+    echo "   Host: $RABBITMQ_HOST"
+    echo "   Port: ${RABBITMQ_PORT:-5672}"
+    echo "   User: ${RABBITMQ_USER:-superset}"
+    echo "   VHost: ${RABBITMQ_VHOST:-/}"
+else
+    echo "ℹ️  RabbitMQ not configured (RABBITMQ_HOST not set)"
+    echo "   Celery will use fallback broker (Redis/KVRocks)"
+fi
+echo ""
 
 # Set configuration
 export SUPERSET_CONFIG="custom_superset_config"
 export PYTHONPATH="/app:$PYTHONPATH"
-echo "Using config: $SUPERSET_CONFIG"
+echo "📋 Configuration:"
+echo "   Config module: $SUPERSET_CONFIG"
+echo "   PYTHONPATH: $PYTHONPATH"
+echo ""
 
 # Initialize PIDs (global scope)
 CELERY_WORKER_PID=""
@@ -99,26 +189,58 @@ trap cleanup SIGINT SIGTERM
 
 # Wait for database to be ready
 echo "⏳ Waiting for database to be ready..."
-while ! python -c "
-import psycopg2
+# CRITICAL: Disable set -e temporarily for database check to prevent script exit on connection failures
+set +e
+DB_READY=false
+DB_CHECK_COUNT=0
+MAX_DB_CHECKS=300  # 10 minutes max (300 * 2 seconds)
+
+while [ "$DB_READY" != "true" ] && [ $DB_CHECK_COUNT -lt $MAX_DB_CHECKS ]; do
+    DB_CHECK_COUNT=$((DB_CHECK_COUNT + 1))
+    if python -c "
+import sys
 import os
 try:
-  conn = psycopg2.connect(
-    host=os.getenv('DATABASE_HOST'),
-    port=os.getenv('DATABASE_PORT'),
-    user=os.getenv('DATABASE_USER'),
-    password=os.getenv('DATABASE_PASSWORD'),
-    dbname=os.getenv('DATABASE_DB')
-  )
-  conn.close()
-  print('Database is ready!')
-  exit(0)
-except Exception as e:
-  print(f'Database not ready: {e}')
-  exit(1)
-"; do sleep 2; done
+    import psycopg2
+except ImportError:
+    print('psycopg2 not available, trying alternative...')
+    sys.exit(1)
 
-echo "✅ Database connection successful"
+try:
+    conn = psycopg2.connect(
+        host=os.getenv('DATABASE_HOST'),
+        port=os.getenv('DATABASE_PORT'),
+        user=os.getenv('DATABASE_USER'),
+        password=os.getenv('DATABASE_PASSWORD'),
+        dbname=os.getenv('DATABASE_DB'),
+        connect_timeout=5
+    )
+    conn.close()
+    print('Database is ready!')
+    sys.exit(0)
+except Exception as e:
+    print(f'Database not ready: {e}')
+    sys.exit(1)
+" 2>/dev/null; then
+        DB_READY=true
+        break
+    fi
+    if [ $((DB_CHECK_COUNT % 15)) -eq 0 ]; then
+        echo "   Still waiting for database... (attempt $DB_CHECK_COUNT/$MAX_DB_CHECKS)"
+    fi
+    sleep 2
+done
+
+# Re-enable set -e
+set -e
+
+if [ "$DB_READY" = "true" ]; then
+    echo "✅ Database connection successful"
+else
+    echo "⚠️  Warning: Database connection check timed out after $MAX_DB_CHECKS attempts"
+    echo "   Continuing anyway - database may become available later"
+    echo "   If migrations fail, the script will handle it gracefully"
+fi
 
 # Function to fix migration issues
 fix_migration_issues() {
@@ -187,6 +309,9 @@ except Exception as e:
 # Run database migrations with error handling
 echo "📊 Running database migrations..."
 
+# CRITICAL: Temporarily disable set -e for migrations to prevent script exit on migration failures
+set +e
+
 # First attempt at migration
 if ! superset db upgrade 2>/dev/null; then
     echo "❌ Database upgrade failed on first attempt"
@@ -210,9 +335,9 @@ if ! superset db upgrade 2>/dev/null; then
             if ! superset db upgrade; then
                 echo "❌ All migration attempts failed"
                 echo "⚠️ Starting server anyway - some features may not work correctly"
-            else
-                echo "✅ Database upgrade succeeded after stamping"
-            fi
+    else
+        echo "✅ Database upgrade succeeded after stamping"
+    fi
         else
             echo "❌ Could not determine latest migration version"
             echo "⚠️ Starting server anyway - some features may not work correctly"
@@ -224,11 +349,18 @@ else
     echo "✅ Database upgrade completed successfully"
 fi
 
+# Re-enable set -e after migrations
+set -e
+
 # Initialize Superset roles and permissions
 echo "🔧 Initializing Superset..."
+# CRITICAL: Temporarily disable set -e for init to prevent script exit
+set +e
 if ! superset init 2>/dev/null; then
     echo "ℹ️ Superset initialization completed (may already be initialized)"
 fi
+# Re-enable set -e
+set -e
 
 echo "✅ Initialization complete. Starting all services..."
 
@@ -241,65 +373,24 @@ start_log_rotation_daemon
 echo ""
 echo "🌾 Starting Celery worker for async queries..."
 
-# Check if Redis is accessible and supports Lua scripts (required for Celery)
-echo "Checking Redis connectivity and Lua script support..."
-REDIS_CHECK=$(python -c "
-import redis
-import os
-import sys
-
-try:
-    r = redis.Redis(
-        host=os.getenv('REDIS_HOST', 'localhost'),
-        port=int(os.getenv('REDIS_PORT', '6379')),
-        password=os.getenv('REDIS_PASSWORD', '') or None,
-        socket_connect_timeout=5
-    )
-    r.ping()
-    
-    # Test Lua script support (required for Celery)
-    try:
-        result = r.eval('return 1', 0)
-        if result == 1:
-            print('OK_SCRIPTS')
-        else:
-            print('OK_NO_SCRIPTS')
-    except redis.exceptions.ResponseError as e:
-        if 'NOSCRIPT' in str(e) or 'command not found' in str(e):
-            print('OK_NO_SCRIPTS')
-        else:
-            print(f'ERROR_SCRIPT: {e}')
-    except Exception as e:
-        print(f'ERROR_SCRIPT: {e}')
-except redis.exceptions.ConnectionError:
-    print('ERROR_CONNECTION')
-except Exception as e:
-    print(f'ERROR: {e}')
-" 2>&1)
-
-if echo "$REDIS_CHECK" | grep -q "OK_SCRIPTS"; then
-    echo "✅ Redis is accessible and supports Lua scripts (required for Celery)"
-elif echo "$REDIS_CHECK" | grep -q "OK_NO_SCRIPTS"; then
-    echo "❌ ERROR: Redis is accessible but does NOT support Lua scripts"
-    echo "   Celery requires Redis >= 2.6 with Lua scripting enabled"
-    echo "   The NOSCRIPT error will occur. Please:"
-    echo "   1. Update Redis to version >= 2.6, OR"
-    echo "   2. Enable Lua scripting in Redis configuration"
-    echo "   Continuing anyway, but Celery worker will likely fail..."
-elif echo "$REDIS_CHECK" | grep -q "ERROR_CONNECTION"; then
-    echo "⚠️  Warning: Cannot connect to Redis. Celery workers may not work properly."
-    echo "   Make sure Redis is running and accessible at ${REDIS_HOST:-localhost}:${REDIS_PORT:-6379}"
-    echo "   Continuing anyway..."
+# Check Redis connectivity (for result backend and cache - not broker since we use RabbitMQ)
+if [ -n "$RABBITMQ_HOST" ]; then
+    echo "✅ Using RabbitMQ as Celery broker (Redis Lua scripts not needed)"
+    echo "   Checking Redis connectivity for result backend and cache..."
+    if python -c "import redis; import os; r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', '6379')), password=os.getenv('REDIS_PASSWORD', '') or None, socket_connect_timeout=5); r.ping()" 2>/dev/null; then
+        echo "✅ Redis is accessible (for result backend and cache)"
+    else
+        echo "⚠️  Warning: Cannot connect to Redis. Result backend and cache may not work properly."
+        echo "   Make sure Redis is running and accessible at ${REDIS_HOST:-localhost}:${REDIS_PORT:-6379}"
+        echo "   Continuing anyway..."
+    fi
 else
-    echo "⚠️  Warning: Redis check failed: $REDIS_CHECK"
-    echo "   Continuing anyway..."
+    echo "ℹ️  RabbitMQ not configured - Celery will use Redis as broker (fallback)"
+    echo "   Note: Redis Lua script support is required when using Redis as broker"
 fi
 
 # Start Celery worker
-# Note: Redis Lua scripts are confirmed working, but NOSCRIPT errors can occur
-# if scripts aren't loaded when the worker starts. The updated Celery config includes
-# broker_connection_retry_on_startup to handle this.
-echo "Starting Celery worker (4 concurrent tasks)..."
+# Concurrency is configurable via CELERY_CONCURRENCY env var (default: 6)
 # Use --uid to avoid running as root (security warning)
 # In Kubernetes, we typically run as UID 1000 or the user specified in securityContext
 CELERY_USER_ID=${CELERY_USER_ID:-1000}
@@ -315,130 +406,6 @@ if ! id -u ${CELERY_USER_ID} > /dev/null 2>&1; then
     fi
 fi
 
-# Pre-warm Redis connection and force script loading
-# This helps prevent NOSCRIPT errors by ensuring Redis is ready and scripts can be loaded
-# CRITICAL: We need to trigger kombu's script loading before Celery worker starts
-echo "Pre-warming Redis connection for Celery..."
-python -c "
-import redis
-import os
-import time
-import sys
-
-try:
-    # Create a Redis connection similar to what kombu will use
-    r = redis.Redis(
-        host=os.getenv('REDIS_HOST', 'localhost'),
-        port=int(os.getenv('REDIS_PORT', '6379')),
-        password=os.getenv('REDIS_PASSWORD', '') or None,
-        socket_connect_timeout=10,  # Increased timeout
-        decode_responses=False  # Match kombu's default
-    )
-    
-    # Test connection with retries
-    max_retries = 5
-    for attempt in range(max_retries):
-        try:
-            r.ping()
-            print('✅ Redis connection established')
-            break
-        except Exception as conn_err:
-            if attempt < max_retries - 1:
-                print(f'   Connection attempt {attempt + 1}/{max_retries} failed, retrying...')
-                time.sleep(2)
-            else:
-                raise
-    
-    # CRITICAL: Clear any existing script cache to force fresh script loading
-    # This ensures kombu will use EVAL first, then cache for EVALSHA
-    try:
-        # SCRIPT FLUSH removes all scripts from cache, forcing fresh loads
-        r.script_flush()
-        print('✅ Cleared Redis script cache (forcing fresh script loads)')
-    except Exception as flush_err:
-        print(f'⚠️  Could not clear script cache: {flush_err}')
-        print('   This is OK - scripts will be loaded on first use')
-    
-    # Test Lua script to ensure Redis is ready
-    result = r.eval('return 1', 0)
-    if result == 1:
-        print('✅ EVAL works - Lua scripts are enabled')
-    else:
-        print(f'❌ EVAL returned unexpected result: {result}')
-        sys.exit(1)
-    
-    # Check Redis version to ensure Lua support
-    try:
-        info = r.info('server')
-        redis_version = info.get('redis_version', 'unknown')
-        print(f'✅ Redis version: {redis_version}')
-        # Redis 2.6+ supports Lua scripts
-        major_version = int(redis_version.split('.')[0])
-        minor_version = int(redis_version.split('.')[1])
-        if major_version < 2 or (major_version == 2 and minor_version < 6):
-            print(f'⚠️  Warning: Redis version {redis_version} may not fully support Lua scripts')
-    except Exception as info_err:
-        print(f'⚠️  Could not check Redis version: {info_err}')
-    
-    # CRITICAL: Try to trigger script loading by doing operations that kombu does
-    # This forces Redis to load the scripts that kombu will need
-    try:
-        # Try to set/get a key (triggers basic operations)
-        r.set('__celery_prewarm__', '1', ex=10)
-        r.get('__celery_prewarm__')
-        
-        # Try to use a lock operation (this is what fails with NOSCRIPT)
-        # We'll use a simple script that kombu might use
-        lock_script = '''
-        if redis.call(\"get\", KEYS[1]) == ARGV[1] then
-            return redis.call(\"del\", KEYS[1])
-        else
-            return 0
-        end
-        '''
-        # Load the script to force it into Redis cache
-        script_sha = r.script_load(lock_script.encode() if isinstance(lock_script, str) else lock_script)
-        if script_sha:
-            print(f'✅ Pre-loaded sample lock script (SHA: {script_sha[:8]}...)')
-            # Test it
-            r.evalsha(script_sha, 1, '__test_lock__', 'test_value')
-            print('✅ EVALSHA works - scripts can be loaded and executed')
-    except Exception as script_err:
-        print(f'⚠️  Script pre-loading warning: {script_err}')
-        print('   This is OK - kombu will load its own scripts')
-    
-    # Force a connection reset by creating a new client
-    # This helps clear any stale script cache in the client
-    r2 = redis.Redis(
-        host=os.getenv('REDIS_HOST', 'localhost'),
-        port=int(os.getenv('REDIS_PORT', '6379')),
-        password=os.getenv('REDIS_PASSWORD', '') or None,
-        socket_connect_timeout=10,
-        decode_responses=False
-    )
-    r2.ping()
-    
-    # Additional delay to ensure Redis is fully ready
-    # This gives time for any background operations to complete
-    print('   Waiting 5 seconds for Redis to be fully ready...')
-    time.sleep(5)
-    
-    print('✅ Redis connection pre-warmed successfully')
-    print('   Script cache cleared - kombu will load scripts fresh on first use')
-except Exception as e:
-    print(f'❌ Redis pre-warm failed: {e}')
-    import traceback
-    traceback.print_exc()
-    print('   Celery will retry on startup, but may still fail with NOSCRIPT')
-    print('   Solution: Check Redis configuration and ensure Lua scripts are enabled')
-    sys.exit(1)  # Exit with error so script knows pre-warm failed
-" 2>&1
-PREWARM_EXIT=$?
-if [ $PREWARM_EXIT -ne 0 ]; then
-    echo "⚠️  Redis pre-warm had issues. Celery may fail with NOSCRIPT error."
-    echo "   Recommended: Restart Redis before starting Celery workers"
-fi
-
 # Set up log rotation for Celery worker
 CELERY_WORKER_LOG="/tmp/celery_worker.log"
 CELERY_WORKER_LOG_MAX_SIZE=${CELERY_WORKER_LOG_MAX_SIZE:-10485760}  # 10MB default
@@ -451,23 +418,19 @@ rotate_log_if_needed "$CELERY_WORKER_LOG" "$CELERY_WORKER_LOG_MAX_SIZE"
 # We still write to file for debugging, but with rotation
 CELERY_LOG_LEVEL=${CELERY_LOG_LEVEL:-warning}  # Use 'warning' to reduce log volume (change to 'info' if needed)
 
-# Add a delay after Redis pre-warm to ensure scripts can be loaded
-# This helps prevent NOSCRIPT errors on first connection
-# Longer delay if pre-warm had issues
-if [ $PREWARM_EXIT -ne 0 ]; then
-    echo "⚠️  Pre-warm had issues. Waiting 10 seconds before starting Celery..."
-    echo "   This gives Redis more time to be fully ready..."
-    sleep 10
-else
-    echo "Waiting 5 seconds for Redis to be fully ready after script cache clear..."
-    sleep 5
-fi
+# Make concurrency configurable via CELERY_CONCURRENCY env var (default: 6)
+CELERY_CONCURRENCY=${CELERY_CONCURRENCY:-6}
 
+# Brief delay to ensure broker is ready
+echo "Waiting 2 seconds for broker to be ready..."
+sleep 2
+
+echo "Starting Celery worker (${CELERY_CONCURRENCY} concurrent tasks)..."
 if [ -n "$CELERY_USER_ID" ]; then
     celery --app=superset.tasks.celery_app:app worker \
         --pool=prefork \
         -O fair \
-        -c 4 \
+        -c ${CELERY_CONCURRENCY} \
         --loglevel=${CELERY_LOG_LEVEL} \
         --uid=${CELERY_USER_ID} \
         > "$CELERY_WORKER_LOG" 2>&1 &
@@ -475,7 +438,7 @@ else
     celery --app=superset.tasks.celery_app:app worker \
         --pool=prefork \
         -O fair \
-        -c 4 \
+        -c ${CELERY_CONCURRENCY} \
         --loglevel=${CELERY_LOG_LEVEL} \
         > "$CELERY_WORKER_LOG" 2>&1 &
 fi
@@ -510,6 +473,245 @@ for i in {1..5}; do
             fi
             CELERY_WORKER_PID=$WORKER_PID
             echo "✅ Celery worker started successfully (PID: $CELERY_WORKER_PID)"
+            
+            # ========================
+            # Verify Celery Worker Connection and Async Modules
+            # ========================
+            # NOTE: These checks are non-fatal - they won't cause the script to exit
+            # We disable set -e temporarily to ensure errors don't stop startup
+            echo ""
+            echo "🔍 Verifying Celery worker connection and async modules..."
+            sleep 3  # Give worker time to fully initialize
+            
+            # Temporarily disable exit on error for verification checks
+            set +e
+            
+            # Check 1: Verify worker is connected to broker (non-fatal)
+            echo "   Checking broker connection..."
+            BROKER_CHECK=$(python -c "
+import sys
+import os
+sys.path.insert(0, '/app')
+os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
+try:
+    from superset.tasks.celery_app import app
+    inspect = app.control.inspect()
+    active_workers = inspect.active()
+    if active_workers:
+        print('✅ Worker connected to broker')
+        print(f'   Active workers: {len(active_workers)}')
+    else:
+        print('⚠️  No active workers found (may still be initializing)')
+except Exception as e:
+    print(f'⚠️  Could not verify broker connection: {e}')
+" 2>&1)
+            if echo "$BROKER_CHECK" | grep -q "✅ Worker connected"; then
+                echo "$BROKER_CHECK" | sed 's/^/   /'
+            else
+                echo "   ⚠️  Broker connection check inconclusive (worker may still be initializing)"
+                echo "$BROKER_CHECK" | sed 's/^/      /' 2>/dev/null || true
+            fi
+            
+            # Check 2: Verify async query tasks are registered (non-fatal)
+            echo "   Checking async query task registration..."
+            TASK_CHECK=$(python -c "
+import sys
+import os
+sys.path.insert(0, '/app')
+os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
+try:
+    # Import config first to ensure CeleryConfig is loaded
+    import custom_superset_config
+    print('✅ Config loaded')
+    
+    # Create Flask app first to ensure app context exists
+    # This is needed because async_queries module accesses current_app.config at import time
+    from superset import create_app
+    flask_app = create_app()
+    print('✅ Flask app created')
+    
+    # Now import Celery app (it will use the Flask app we just created)
+    # CRITICAL: celery_app.py now imports async_queries, so tasks should be registered
+    from superset.tasks.celery_app import app
+    print('✅ Celery app imported (async_queries should be imported via celery_app.py)')
+    
+    # Force Celery to load tasks from imports by accessing the config
+    # This ensures tasks are registered
+    with flask_app.app_context():
+        app.config_from_object(custom_superset_config.CeleryConfig)
+        print('✅ Celery config loaded')
+        
+        # Explicitly import async_queries module again to ensure tasks are registered
+        # This is a double-check since celery_app.py should have already imported it
+        try:
+            from superset.tasks import async_queries
+            print('✅ async_queries module imported directly')
+            # Access the tasks to ensure they're registered
+            _ = async_queries.load_chart_data_into_cache
+            _ = async_queries.load_explore_json_into_cache
+            print('✅ async_queries tasks accessed')
+        except Exception as import_err:
+            print(f'⚠️  Error importing async_queries: {import_err}')
+            import traceback
+            traceback.print_exc()
+    
+    # Now check registered tasks
+    registered_tasks = list(app.tasks.keys())
+    print(f'📋 Total registered tasks: {len(registered_tasks)}')
+    
+    # Check for async query tasks
+    # Tasks can be registered with different naming patterns:
+    # 1. Explicit name: 'load_chart_data_into_cache' (from @celery_app.task(name="..."))
+    # 2. Full module path: 'superset.tasks.async_queries.load_chart_data_into_cache'
+    # 3. Default Celery pattern: 'superset.tasks.async_queries.load_chart_data_into_cache'
+    required_task_names = [
+        'load_chart_data_into_cache',
+        'load_explore_json_into_cache',
+    ]
+    required_task_paths = [
+        'superset.tasks.async_queries.load_chart_data_into_cache',
+        'superset.tasks.async_queries.load_explore_json_into_cache',
+    ]
+    
+    found_tasks = []
+    missing_tasks = []
+    
+    # Check both explicit names and full paths
+    # Also check if task name appears anywhere in the registered task name (more flexible)
+    for task_name in required_task_names:
+        found = False
+        found_task_name = None
+        
+        # Check explicit name first (most common)
+        if task_name in registered_tasks:
+            found_tasks.append(task_name)
+            found_task_name = task_name
+            found = True
+        # Check full module path
+        full_path = f'superset.tasks.async_queries.{task_name}'
+        if full_path in registered_tasks:
+            if not found:  # Don't add twice
+                found_tasks.append(full_path)
+                found_task_name = full_path
+            found = True
+        # Also check if task name appears anywhere in registered tasks (flexible matching)
+        if not found:
+            for registered_task in registered_tasks:
+                if task_name in registered_task or registered_task.endswith(f'.{task_name}'):
+                    found_tasks.append(registered_task)
+                    found_task_name = registered_task
+                    found = True
+                    break
+        
+        if not found:
+            missing_tasks.append(task_name)
+    
+    if found_tasks:
+        print('✅ Async query tasks registered:')
+        for task in found_tasks:
+            print(f'   - {task}')
+    else:
+        print('❌ No async query tasks found!')
+    
+    if missing_tasks:
+        print('⚠️  Missing async query tasks:')
+        for task in missing_tasks:
+            print(f'   - {task} (checked explicit name, full path, and partial matches)')
+        print('   💡 Check that superset.tasks.async_queries is imported in celery_app.py')
+        print('   💡 Also verify that celery_app.py imports async_queries module')
+        print('   💡 Ensure load_chart_data_into_cache and load_explore_json_into_cache are explicitly imported')
+    
+    # Also check for SQL Lab tasks
+    sql_lab_tasks = [t for t in registered_tasks if 'sql_lab' in t]
+    if sql_lab_tasks:
+        print(f'✅ SQL Lab tasks registered ({len(sql_lab_tasks)} tasks)')
+    
+    # Show some sample task names for debugging
+    if len(registered_tasks) > 0:
+        print('📋 Sample registered tasks (first 5):')
+        for task in list(registered_tasks)[:5]:
+            print(f'   - {task}')
+except ImportError as e:
+    print(f'❌ Failed to import celery app: {e}')
+    import traceback
+    traceback.print_exc()
+except Exception as e:
+    print(f'⚠️  Error checking tasks: {e}')
+    import traceback
+    traceback.print_exc()
+" 2>&1)
+            echo "$TASK_CHECK" | sed 's/^/   /' 2>/dev/null || true
+            if echo "$TASK_CHECK" | grep -q "❌"; then
+                echo "   ⚠️  Async query tasks not registered - async chart/dashboard queries will not work!"
+            fi
+            
+            # Check 3: Verify GLOBAL_ASYNC_QUERIES configuration (non-fatal)
+            echo "   Checking GLOBAL_ASYNC_QUERIES configuration..."
+            ASYNC_CONFIG_CHECK=$(python -c "
+import sys
+import os
+sys.path.insert(0, '/app')
+os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
+try:
+    # Check environment variable first (simpler, no app context needed)
+    env_value = os.getenv('GLOBAL_ASYNC_QUERIES', '').lower()
+    if env_value in ('true', '1', 'yes', 'on'):
+        print('✅ GLOBAL_ASYNC_QUERIES: Enabled via env var (chart/dashboard queries will run async)')
+    elif env_value in ('false', '0', 'no', 'off'):
+        print('ℹ️  GLOBAL_ASYNC_QUERIES: Disabled via env var (chart/dashboard queries will run synchronously)')
+    else:
+        # Try to read from config file
+        try:
+            import custom_superset_config
+            # GLOBAL_ASYNC_QUERIES is in FEATURE_FLAGS dict
+            feature_flags = getattr(custom_superset_config, 'FEATURE_FLAGS', {})
+            global_async = feature_flags.get('GLOBAL_ASYNC_QUERIES', False)
+            if global_async:
+                print('✅ GLOBAL_ASYNC_QUERIES: Enabled in config (chart/dashboard queries will run async)')
+            else:
+                print('ℹ️  GLOBAL_ASYNC_QUERIES: Disabled in config (chart/dashboard queries will run synchronously)')
+                print('   💡 To enable: Set GLOBAL_ASYNC_QUERIES=true in environment variables')
+        except Exception as cfg_e:
+            print(f'⚠️  Could not read config: {cfg_e}')
+            print('   💡 Set GLOBAL_ASYNC_QUERIES=true in environment variables to enable')
+except Exception as e:
+    print(f'⚠️  Could not check GLOBAL_ASYNC_QUERIES: {e}')
+" 2>&1)
+            echo "$ASYNC_CONFIG_CHECK" | sed 's/^/   /' 2>/dev/null || true
+            
+            # Check 4: Verify async_queries module can be imported (non-fatal)
+            echo "   Checking async_queries module import..."
+            MODULE_CHECK=$(python -c "
+import sys
+import os
+sys.path.insert(0, '/app')
+os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
+try:
+    from superset.tasks import async_queries
+    print('✅ async_queries module imported successfully')
+    
+    # Check for key functions
+    if hasattr(async_queries, 'load_chart_data_into_cache'):
+        print('   ✅ load_chart_data_into_cache function found')
+    else:
+        print('   ❌ load_chart_data_into_cache function NOT found')
+    
+    if hasattr(async_queries, 'load_explore_json_into_cache'):
+        print('   ✅ load_explore_json_into_cache function found')
+    else:
+        print('   ❌ load_explore_json_into_cache function NOT found')
+except ImportError as e:
+    print(f'❌ Failed to import async_queries module: {e}')
+except Exception as e:
+    print(f'⚠️  Error checking module: {e}')
+" 2>&1)
+            echo "$MODULE_CHECK" | sed 's/^/   /' 2>/dev/null || true
+            
+            # Re-enable exit on error
+            set -e
+            
+            echo ""
+            echo "✅ Celery worker verification complete"
             break
         fi
     fi
@@ -536,10 +738,10 @@ for i in {1..5}; do
         if [ -n "$CELERY_WORKER_PID" ]; then
             if ! ps -p $CELERY_WORKER_PID > /dev/null 2>&1; then
                 echo "   Worker process (PID: $CELERY_WORKER_PID) is not running."
-                # Check exit code if possible
-                wait $CELERY_WORKER_PID 2>/dev/null
+                # Check exit code if possible (safe - won't fail if PID doesn't exist)
+                wait $CELERY_WORKER_PID 2>/dev/null || true
                 EXIT_CODE=$?
-                if [ $EXIT_CODE -ne 0 ]; then
+                if [ $EXIT_CODE -ne 0 ] && [ $EXIT_CODE -ne 127 ]; then
                     echo "   Worker exited with code: $EXIT_CODE"
                 fi
             fi
@@ -599,74 +801,105 @@ else
     # Check if node_modules exists
     if [ ! -d "node_modules" ]; then
         echo "Installing WebSocket server dependencies..."
-        npm install --no-audit 2>/dev/null || {
+        # CRITICAL: Temporarily disable set -e for npm install to prevent script exit
+        set +e
+        npm install --no-audit 2>/dev/null
+        INSTALL_EXIT_CODE=$?
+        set -e
+        if [ $INSTALL_EXIT_CODE -ne 0 ]; then
             echo "⚠️  Warning: Failed to install WebSocket dependencies. Skipping WebSocket server."
             cd /app
             WEBSOCKET_SHOULD_START=false
-        }
+        fi
     fi
     
-    # Always build the TypeScript code to ensure it's up to date
-    # In Docker/production, check if build is needed
+    # CRITICAL: In Docker/production, the WebSocket server should already be built
+    # by the Dockerfile build stage. We should only rebuild if:
+    # 1. Explicitly forced via FORCE_REBUILD_WEBSOCKET=true
+    # 2. dist/index.js doesn't exist (build stage failed or wasn't run)
+    # 3. Running in development mode (not in Docker)
+    
     NEEDS_BUILD=false
     FORCE_REBUILD="${FORCE_REBUILD_WEBSOCKET:-false}"
     
-    # Always build if explicitly forced
-    if [ "$FORCE_REBUILD" = "true" ]; then
-        NEEDS_BUILD=true
-        echo "🔨 Force rebuilding WebSocket server..."
-    elif [ ! -d "dist" ] || [ ! -f "dist/index.js" ]; then
-        NEEDS_BUILD=true
-        echo "🔨 Building WebSocket server (dist/index.js not found)..."
-    else
-        # Check if any TypeScript source file is newer than the build
-        # Use stat -c for Linux (Docker) instead of stat -f (macOS)
-        LATEST_SOURCE=$(find src -name "*.ts" -type f -exec stat -c "%Y" {} \; 2>/dev/null | sort -n | tail -1 || find src -name "*.ts" -type f -exec stat -f "%m" {} \; 2>/dev/null | sort -n | tail -1)
-        BUILD_TIME=$(stat -c "%Y" dist/index.js 2>/dev/null || stat -f "%m" dist/index.js 2>/dev/null || echo "0")
-        if [ -n "$LATEST_SOURCE" ] && [ -n "$BUILD_TIME" ] && [ "$LATEST_SOURCE" -gt "$BUILD_TIME" ] 2>/dev/null; then
-            NEEDS_BUILD=true
-            echo "🔨 Building WebSocket server (source files are newer than build)..."
-        else
-            # Verify build is valid
-            if ! head -1 dist/index.js 2>/dev/null | grep -q "use strict\|function\|const\|var\|let\|import\|export" 2>/dev/null; then
+    # Check if we're in Docker (production) - dist/index.js should already exist
+    if [ -f "dist/index.js" ]; then
+        # Build exists - verify it's valid
+        if head -1 dist/index.js 2>/dev/null | grep -q "use strict\|function\|const\|var\|let\|import\|export" 2>/dev/null; then
+            echo "✅ WebSocket server build exists from Dockerfile (dist/index.js found and valid)"
+            # Only rebuild if explicitly forced
+            if [ "$FORCE_REBUILD" = "true" ]; then
                 NEEDS_BUILD=true
-                echo "🔨 Building WebSocket server (existing build appears invalid)..."
+                echo "🔨 Force rebuilding WebSocket server (FORCE_REBUILD_WEBSOCKET=true)..."
             else
-                echo "✅ WebSocket server build exists and appears valid"
+                NEEDS_BUILD=false
+                echo "   Using pre-built WebSocket server from Dockerfile"
             fi
+        else
+            # Build exists but appears invalid
+            NEEDS_BUILD=true
+            echo "🔨 Building WebSocket server (existing build appears invalid)..."
         fi
+    else
+        # No build found - must build
+        NEEDS_BUILD=true
+        echo "🔨 Building WebSocket server (dist/index.js not found - Dockerfile build may have failed)..."
     fi
     
     if [ "$NEEDS_BUILD" = "true" ]; then
         echo "🔨 Building WebSocket server TypeScript code..."
+        
+        # CRITICAL: Temporarily disable set -e for build to prevent script exit on build failures
+        set +e
+        
+        # Verify node_modules exists (should be copied from Dockerfile build stage)
+        if [ ! -d "node_modules" ]; then
+            echo "⚠️  Warning: node_modules not found. Installing dependencies..."
+            npm install --no-audit 2>/dev/null || {
+                echo "❌ Error: Failed to install dependencies"
+                BUILD_ERROR="npm install failed - node_modules missing"
+            }
+        fi
         
         # Check if TypeScript is available in node_modules (from build stage)
         # First check if node_modules exists and has TypeScript
         TSC_PATH=""
         if [ -f "node_modules/.bin/tsc" ]; then
             TSC_PATH="./node_modules/.bin/tsc"
+            echo "   ✅ Found TypeScript in node_modules/.bin/tsc"
         elif [ -d "node_modules/typescript" ] && [ -f "node_modules/typescript/bin/tsc" ]; then
             TSC_PATH="./node_modules/typescript/bin/tsc"
+            echo "   ✅ Found TypeScript in node_modules/typescript/bin/tsc"
         elif command -v tsc &> /dev/null; then
             TSC_PATH="tsc"
+            echo "   ✅ Found TypeScript in PATH"
         elif command -v npx &> /dev/null; then
             # Check if TypeScript package exists in node_modules
             if [ -d "node_modules/typescript" ] || npm list typescript &> /dev/null 2>&1; then
                 TSC_PATH="npx"
+                echo "   ✅ Using npx to run TypeScript"
             else
+                echo "   ⚠️  TypeScript not found in node_modules, installing..."
                 # Install TypeScript - this should work since we have npm
                 if npm install --save-dev typescript &>/dev/null; then
                     if [ -f "node_modules/.bin/tsc" ]; then
                         TSC_PATH="./node_modules/.bin/tsc"
+                        echo "   ✅ TypeScript installed successfully"
                     elif [ -f "node_modules/typescript/bin/tsc" ]; then
                         TSC_PATH="./node_modules/typescript/bin/tsc"
+                        echo "   ✅ TypeScript installed successfully"
                     else
                         TSC_PATH="npx"
+                        echo "   ⚠️  Using npx as fallback"
                     fi
                 else
                     TSC_PATH="npx"
+                    echo "   ⚠️  TypeScript installation failed, using npx as fallback"
                 fi
             fi
+        else
+            echo "   ❌ Error: Neither tsc nor npx found in PATH"
+            BUILD_ERROR="TypeScript compiler not available"
         fi
         
         # Clean previous build to ensure fresh build
@@ -674,39 +907,134 @@ else
             rm -rf dist
         fi
         
-        # Try building with the available TypeScript
+        # Try building with npm run build first (preferred method - uses tsconfig.json)
+        # This is the standard way and ensures proper configuration
         BUILD_SUCCESS=false
         BUILD_ERROR=""
-        if [ -n "$TSC_PATH" ]; then
-            if [ "$TSC_PATH" = "./node_modules/.bin/tsc" ] || [ "$TSC_PATH" = "./node_modules/typescript/bin/tsc" ]; then
-                BUILD_OUTPUT=$(bash -c "$TSC_PATH" 2>&1) && BUILD_SUCCESS=true || BUILD_ERROR="$BUILD_OUTPUT"
-                if [ "$BUILD_SUCCESS" != "true" ]; then
-                    # Try running the TypeScript compiler with node
-                    BUILD_OUTPUT=$(node "$TSC_PATH" 2>&1) && BUILD_SUCCESS=true || BUILD_ERROR="$BUILD_OUTPUT"
-                fi
-            elif [ "$TSC_PATH" = "tsc" ]; then
-                BUILD_OUTPUT=$(tsc 2>&1) && BUILD_SUCCESS=true || BUILD_ERROR="$BUILD_OUTPUT"
-            elif [ "$TSC_PATH" = "npx" ]; then
-                # Use -p to install package, then run tsc
-                BUILD_OUTPUT=$(npx --yes -p typescript@latest tsc 2>&1) && BUILD_SUCCESS=true || BUILD_ERROR="$BUILD_OUTPUT"
-                if [ "$BUILD_SUCCESS" != "true" ]; then
-                    # Try with just typescript (no version)
-                    BUILD_OUTPUT=$(npx --yes -p typescript tsc 2>&1) && BUILD_SUCCESS=true || BUILD_ERROR="$BUILD_OUTPUT"
-                    if [ "$BUILD_SUCCESS" != "true" ]; then
-                        # Try without -p flag (if TypeScript is already in node_modules)
-                        BUILD_OUTPUT=$(npx --yes tsc 2>&1) && BUILD_SUCCESS=true || BUILD_ERROR="$BUILD_OUTPUT"
+        
+        # First try: npm run build (uses package.json script which runs tsc with tsconfig.json)
+        # CRITICAL: Use simple if statement like run_local_insights.sh - this is more reliable
+        if [ -f "package.json" ] && command -v npm &> /dev/null; then
+            echo "   Trying npm run build (preferred method)..."
+            # Capture build output for debugging
+            BUILD_OUTPUT_FILE="/tmp/websocket_build_output.log"
+            # Use simple if statement - capture output to file for debugging
+            if npm run build > "$BUILD_OUTPUT_FILE" 2>&1; then
+                if [ -f "dist/index.js" ]; then
+                    BUILD_SUCCESS=true
+                    echo "   ✅ Build succeeded using npm run build"
+                else
+                    BUILD_ERROR="Build command succeeded but dist/index.js not found"
+                    echo "   ⚠️  Build command succeeded but dist/index.js not found, trying direct tsc..."
+                    echo "   Build output saved to: $BUILD_OUTPUT_FILE"
+                    # Show last 20 lines of build output for debugging
+                    if [ -f "$BUILD_OUTPUT_FILE" ]; then
+                        echo "   Last 20 lines of build output:"
+                        tail -20 "$BUILD_OUTPUT_FILE" | sed 's/^/      /'
                     fi
                 fi
+            else
+                BUILD_ERROR="npm run build failed"
+                echo "   ⚠️  npm run build failed, trying direct tsc..."
+                echo "   Build output saved to: $BUILD_OUTPUT_FILE"
+                # Show last 30 lines of build output for debugging
+                if [ -f "$BUILD_OUTPUT_FILE" ]; then
+                    echo "   Last 30 lines of build output:"
+                    tail -30 "$BUILD_OUTPUT_FILE" | sed 's/^/      /'
+                fi
             fi
-        else
-            BUILD_ERROR="TypeScript compiler not found (checked: node_modules/.bin/tsc, tsc command, npx)"
         fi
+        
+        # Fallback: Try direct tsc if npm run build failed or npm not available
+        # CRITICAL: All commands here are already protected by set +e, so they won't cause script exit
+        # CRITICAL: Ensure we're in the correct directory before running tsc
+        if [ "$BUILD_SUCCESS" != "true" ] && [ -n "$TSC_PATH" ]; then
+            # Verify we're in the right directory
+            if [ "$(pwd)" != "/app/superset-websocket" ]; then
+                cd /app/superset-websocket || {
+                    BUILD_ERROR="Cannot change to /app/superset-websocket directory"
+                    echo "   ❌ $BUILD_ERROR"
+                }
+            fi
+            
+            # Verify src/index.ts exists before trying to compile
+            if [ ! -f "src/index.ts" ]; then
+                BUILD_ERROR="src/index.ts not found in $(pwd)"
+                echo "   ❌ $BUILD_ERROR"
+                echo "   💡 Current directory: $(pwd)"
+                echo "   💡 Files in current directory:"
+                ls -la | head -10 | sed 's/^/      /' || true
+            elif [ -f "tsconfig.json" ]; then
+                # Use tsconfig.json (preferred - it includes src/**/*)
+                if [ "$TSC_PATH" = "./node_modules/.bin/tsc" ] || [ "$TSC_PATH" = "./node_modules/typescript/bin/tsc" ]; then
+                    if bash -c "$TSC_PATH" 2>&1 && [ -f "dist/index.js" ]; then
+                        BUILD_SUCCESS=true
+                        echo "   ✅ Build succeeded using $TSC_PATH with tsconfig.json"
+                    else
+                        BUILD_ERROR="Direct tsc with tsconfig.json failed"
+                    fi
+                elif [ "$TSC_PATH" = "tsc" ]; then
+                    if tsc 2>&1 && [ -f "dist/index.js" ]; then
+                        BUILD_SUCCESS=true
+                        echo "   ✅ Build succeeded using tsc with tsconfig.json"
+                    else
+                        BUILD_ERROR="tsc with tsconfig.json failed"
+                    fi
+                elif [ "$TSC_PATH" = "npx" ]; then
+                    if npx --yes -p typescript@latest tsc 2>&1 && [ -f "dist/index.js" ]; then
+                        BUILD_SUCCESS=true
+                        echo "   ✅ Build succeeded using npx tsc with tsconfig.json"
+                    elif npx --yes -p typescript tsc 2>&1 && [ -f "dist/index.js" ]; then
+                        BUILD_SUCCESS=true
+                        echo "   ✅ Build succeeded using npx typescript tsc with tsconfig.json"
+                    else
+                        BUILD_ERROR="npx tsc with tsconfig.json failed"
+                    fi
+                fi
+            else
+                # No tsconfig.json - this shouldn't happen, but handle it
+                BUILD_ERROR="tsconfig.json not found in $(pwd)"
+                echo "   ❌ $BUILD_ERROR"
+            fi
+        elif [ "$BUILD_SUCCESS" != "true" ] && [ -z "$TSC_PATH" ]; then
+            BUILD_ERROR="TypeScript compiler not found (checked: npm run build, node_modules/.bin/tsc, tsc command, npx)"
+        fi
+        
+        # Re-enable set -e after build attempts
+        set -e
+        
+        # CRITICAL: Create log file even if build fails (for debugging)
+        # This ensures we can see build errors even if the server doesn't start
+        WEBSOCKET_LOG="/tmp/websocket.log"
+        WEBSOCKET_LOG_MAX_SIZE=${WEBSOCKET_LOG_MAX_SIZE:-5242880}  # 5MB default
+        rotate_log_if_needed "$WEBSOCKET_LOG" "$WEBSOCKET_LOG_MAX_SIZE"
+        
+        # Log build result to file for debugging
+        {
+            echo "=== WebSocket Build Attempt $(date) ==="
+            if [ "$BUILD_SUCCESS" = "true" ]; then
+                echo "✅ Build succeeded"
+            else
+                echo "❌ Build failed"
+                if [ -n "$BUILD_ERROR" ]; then
+                    echo "   Error: $BUILD_ERROR"
+                fi
+            fi
+            echo ""
+            # Copy build output if it exists
+            if [ -f "/tmp/websocket_build_output.log" ]; then
+                echo "=== Full Build Output ==="
+                cat "/tmp/websocket_build_output.log"
+                echo ""
+            fi
+        } >> "$WEBSOCKET_LOG" 2>&1 || true
         
         if [ "$BUILD_SUCCESS" = "true" ]; then
             echo "✅ WebSocket server built successfully"
             # Verify the build was created
             if [ ! -f "dist/index.js" ]; then
                 echo "❌ Error: Build succeeded but dist/index.js not found"
+                echo "❌ Error: Build succeeded but dist/index.js not found" >> "$WEBSOCKET_LOG" 2>&1 || true
                 WEBSOCKET_SHOULD_START=false
             fi
         else
@@ -715,30 +1043,57 @@ else
                 echo "⚠️  Warning: Build failed, using existing build"
                 if [ -n "$BUILD_ERROR" ]; then
                     echo "   Build error: ${BUILD_ERROR:0:200}..."
+                    echo "   Build error: ${BUILD_ERROR:0:200}..." >> "$WEBSOCKET_LOG" 2>&1 || true
                 fi
             else
                 echo "❌ Error: Failed to build WebSocket server. Skipping."
                 if [ -n "$BUILD_ERROR" ]; then
-                    echo "   Build error:"
-                    echo "$BUILD_ERROR" | head -20 | sed 's/^/      /'
+                    echo "   Build error: $BUILD_ERROR"
+                    echo "   Build error: $BUILD_ERROR" >> "$WEBSOCKET_LOG" 2>&1 || true
                 fi
+                echo "   💡 WebSocket features will fall back to HTTP polling (this is normal)"
+                echo "   💡 Check /tmp/websocket.log for build errors"
+                # Log detailed build failure info
+                {
+                    echo "=== Build Failure Details ==="
+                    echo "Current directory: $(pwd)"
+                    echo "Files in directory:"
+                    ls -la | head -20 || true
+                    echo ""
+                    echo "Checking for TypeScript files:"
+                    find src -name "*.ts" -type f 2>/dev/null | head -10 || echo "No TypeScript files found"
+                    echo ""
+                    echo "Checking for node_modules:"
+                    [ -d "node_modules" ] && echo "node_modules exists" || echo "node_modules NOT found"
+                    [ -f "package.json" ] && echo "package.json exists" || echo "package.json NOT found"
+                    [ -f "tsconfig.json" ] && echo "tsconfig.json exists" || echo "tsconfig.json NOT found"
+                    echo ""
+                } >> "$WEBSOCKET_LOG" 2>&1 || true
                 WEBSOCKET_SHOULD_START=false
             fi
         fi
     else
-        # Even if we're not rebuilding, verify the build exists
-        if [ ! -f "dist/index.js" ]; then
-            NEEDS_BUILD=true
-            echo "🔨 Building WebSocket server (dist/index.js not found)..."
-            BUILD_OUTPUT=$(npm run build 2>&1)
-            if [ $? -eq 0 ]; then
-                echo "✅ WebSocket server built successfully"
+        # Build not needed - verify the pre-built dist/index.js exists and is valid
+        if [ -f "dist/index.js" ]; then
+            # Verify it's a valid JavaScript file
+            if head -1 dist/index.js 2>/dev/null | grep -q "use strict\|function\|const\|var\|let\|import\|export" 2>/dev/null; then
+                echo "✅ Using pre-built WebSocket server from Dockerfile"
+                echo "   Build file: dist/index.js (from Dockerfile build stage)"
             else
-                echo "❌ Error: Build failed. Skipping WebSocket server."
-                echo "   Build error:"
-                echo "$BUILD_OUTPUT" | tail -20 | sed 's/^/      /'
+                echo "⚠️  Warning: dist/index.js exists but appears invalid"
+                echo "   Attempting to rebuild..."
+                NEEDS_BUILD=true
+                # Fall through to build logic above (but we already checked, so skip)
+                echo "   ⚠️  Invalid build detected, but rebuild logic already processed"
+                echo "   💡 Check Dockerfile build logs for WebSocket build errors"
                 WEBSOCKET_SHOULD_START=false
             fi
+        else
+            echo "❌ Error: dist/index.js not found and build not needed"
+            echo "   This indicates the Dockerfile build stage failed"
+            echo "   Check Docker build logs for WebSocket build errors"
+            echo "   💡 WebSocket features will fall back to HTTP polling"
+            WEBSOCKET_SHOULD_START=false
         fi
     fi
     
@@ -775,6 +1130,12 @@ print(secret)
         REDIS_HOST="${REDIS_HOST:-localhost}"
         REDIS_PORT="${REDIS_PORT:-6379}"
         REDIS_PASSWORD="${REDIS_PASSWORD:-}"
+        # CRITICAL: Use DB 4 to match GLOBAL_ASYNC_QUERIES_CACHE_BACKEND in custom_superset_config.py
+        # Flask/Celery write events to DB 4 (hardcoded in custom_superset_config.py line 823)
+        # WebSocket must read from the same DB to receive events
+        # KVRocks is Redis-compatible and supports database selection (DB 0-15)
+        # If REDIS_DB env var is not set, default to 4 to match Flask config
+        REDIS_DB="${REDIS_DB:-4}"
         WEBSOCKET_PORT="${WEBSOCKET_PORT:-8080}"
         
         cat > config.json <<EOF
@@ -791,8 +1152,8 @@ print(secret)
   "redis": {
     "port": ${REDIS_PORT},
     "host": "${REDIS_HOST}",
-    "password": "${REDIS_PASSWORD}",
-    "db": 0,
+    "password": "${REDIS_PASSWORD:-}",
+    "db": ${REDIS_DB},
     "ssl": false
   },
   "redisStreamPrefix": "async-events-",
@@ -804,10 +1165,10 @@ EOF
             echo "✅ Created/updated config.json with Redis and JWT settings"
         fi
         
-        # Check if Redis is accessible
-        if ! python -c "import redis; import os; r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', '6379')), password=os.getenv('REDIS_PASSWORD', '') or None); r.ping()" 2>/dev/null; then
-            echo "⚠️  Warning: Cannot connect to Redis. WebSocket server may not work properly."
-            echo "   Make sure Redis is running and accessible."
+        # Check if Redis is accessible (using DB 4 to match async queries config)
+        if ! python -c "import redis; import os; r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', '6379')), db=int(os.getenv('REDIS_DB', '4')), password=os.getenv('REDIS_PASSWORD', '') or None); r.ping()" 2>/dev/null; then
+            echo "⚠️  Warning: Cannot connect to Redis (DB ${REDIS_DB:-4}). WebSocket server may not work properly."
+            echo "   Make sure Redis is running and accessible on DB ${REDIS_DB:-4}."
             echo "   Continuing anyway..."
         fi
         
@@ -842,18 +1203,24 @@ print(secret)
 ")
             
             # Use environment variables for config overrides
+            # CRITICAL: Use DB 4 to match GLOBAL_ASYNC_QUERIES_CACHE_BACKEND (hardcoded in custom_superset_config.py)
+            # KVRocks supports database selection (DB 0-15) just like Redis
             export REDIS_HOST="${REDIS_HOST:-localhost}"
             export REDIS_PORT="${REDIS_PORT:-6379}"
+            # Default to DB 4 if not set (matches Flask config hardcoded value)
+            export REDIS_DB="${REDIS_DB:-4}"
             export JWT_SECRET="${EXTENDED_SECRET}"
             export JWT_COOKIE_NAME="async-token"
             export REDIS_STREAM_PREFIX="async-events-"
             
-            # Set up log rotation for WebSocket
+            # Set up log rotation for WebSocket (already created above if build failed)
             WEBSOCKET_LOG="/tmp/websocket.log"
             WEBSOCKET_LOG_MAX_SIZE=${WEBSOCKET_LOG_MAX_SIZE:-5242880}  # 5MB default
             
-            # Rotate before starting
-            rotate_log_if_needed "$WEBSOCKET_LOG" "$WEBSOCKET_LOG_MAX_SIZE"
+            # Rotate before starting (if not already created above)
+            if [ ! -f "$WEBSOCKET_LOG" ]; then
+                rotate_log_if_needed "$WEBSOCKET_LOG" "$WEBSOCKET_LOG_MAX_SIZE"
+            fi
             
             # CRITICAL: Ensure we're in /app/superset-websocket before running npm start
             # (We should already be here, but double-check)
@@ -897,22 +1264,60 @@ print(secret)
                     else
                         echo "   Log file not found. Server may have crashed immediately."
                     fi
-                    # Check exit code if possible
+                    # Check exit code if possible (safe - won't fail if PID doesn't exist)
                     if [ -n "$WEBSOCKET_PID" ]; then
                         if ! ps -p $WEBSOCKET_PID > /dev/null 2>&1; then
-                            wait $WEBSOCKET_PID 2>/dev/null
+                            wait $WEBSOCKET_PID 2>/dev/null || true
                             EXIT_CODE=$?
-                            if [ $EXIT_CODE -ne 0 ]; then
+                            if [ $EXIT_CODE -ne 0 ] && [ $EXIT_CODE -ne 127 ]; then
                                 echo "   Server exited with code: $EXIT_CODE"
                             fi
                         fi
                     fi
+                    # Try to diagnose the issue
+                    echo "   🔍 Diagnosing WebSocket server startup issues..."
+                    if [ ! -f "/app/superset-websocket/dist/index.js" ]; then
+                        echo "   ❌ dist/index.js not found - build may have failed"
+                    fi
+                    if ! command -v node &> /dev/null; then
+                        echo "   ❌ Node.js not found in PATH"
+                    else
+                        NODE_VERSION=$(node --version 2>/dev/null || echo "unknown")
+                        echo "   ℹ️  Node.js version: $NODE_VERSION"
+                    fi
+                    # Check if port is in use
+                    WS_PORT="${WEBSOCKET_PORT:-8080}"
+                    if command -v lsof &> /dev/null; then
+                        if lsof -i :$WS_PORT &> /dev/null; then
+                            echo "   ⚠️  Port $WS_PORT is in use by another process"
+                        fi
+                    fi
                     WEBSOCKET_PID=""
                     echo "   ⚠️  WebSocket server failed to start, but continuing..."
+                    echo "   💡 Async queries will fall back to HTTP polling"
                 else
+                    # Verify server is actually listening on the port
+                    WS_PORT="${WEBSOCKET_PORT:-8080}"
+                    echo "   🔍 Verifying WebSocket server is listening on port $WS_PORT..."
+                    sleep 1
+                    # Try to connect to health endpoint
+                    if command -v curl &> /dev/null; then
+                        if curl -s -f "http://localhost:$WS_PORT/health" > /dev/null 2>&1; then
+                            echo "   ✅ WebSocket server health check passed"
+                        else
+                            echo "   ⚠️  WebSocket server process running but health check failed"
+                            echo "   💡 Server may still be initializing or Redis connection may be failing"
+                        fi
+                    elif command -v nc &> /dev/null; then
+                        if echo "" | nc -z localhost $WS_PORT 2>/dev/null; then
+                            echo "   ✅ WebSocket server port $WS_PORT is listening"
+                        else
+                            echo "   ⚠️  WebSocket server process running but port not listening"
+                        fi
+                    fi
                     # Show connection info if started successfully
-                    echo "   Listening on: ws://localhost:${WEBSOCKET_PORT:-8080}"
-                    echo "   Frontend will connect to: ws://localhost:${WEBSOCKET_PORT:-8080}/insights"
+                    echo "   Listening on: ws://localhost:$WS_PORT"
+                    echo "   Frontend will connect to: ws://localhost:$WS_PORT/insights"
                 fi
             fi
         fi
@@ -928,7 +1333,9 @@ fi
 echo ""
 echo "🌐 Starting Flask application on port ${SUPERSET_PORT:-8088}..."
 echo ""
+echo ""
 echo "📊 Service Status:"
+echo "=================="
 # Check Celery Worker status and show logs if failed
 if [ -n "$CELERY_WORKER_PID" ] && ps -p $CELERY_WORKER_PID > /dev/null 2>&1 || pgrep -f "celery.*worker" > /dev/null; then
     CELERY_WORKER_STATUS="✅ Running (PID: ${CELERY_WORKER_PID:-$(pgrep -f 'celery.*worker' | head -1)})"
@@ -958,8 +1365,50 @@ else
 fi
 
 # Check WebSocket status and show logs if failed
-if [ -n "$WEBSOCKET_PID" ] && ps -p $WEBSOCKET_PID > /dev/null 2>&1 || pgrep -f "node.*dist/index.js" > /dev/null; then
-    WEBSOCKET_STATUS="✅ Running (PID: ${WEBSOCKET_PID:-$(pgrep -f 'node.*dist/index.js' | head -1)})"
+# Use multiple patterns to find the WebSocket server process
+WEBSOCKET_PID_FOUND=""
+if [ -n "$WEBSOCKET_PID" ] && ps -p $WEBSOCKET_PID > /dev/null 2>&1; then
+    WEBSOCKET_PID_FOUND="$WEBSOCKET_PID"
+elif pgrep -f "node.*dist/index.js.*start" > /dev/null; then
+    WEBSOCKET_PID_FOUND=$(pgrep -f "node.*dist/index.js.*start" | head -1)
+elif pgrep -f "node.*dist/index.js" > /dev/null; then
+    WEBSOCKET_PID_FOUND=$(pgrep -f "node.*dist/index.js" | head -1)
+elif pgrep -f "superset-websocket" > /dev/null; then
+    WEBSOCKET_PID_FOUND=$(pgrep -f "superset-websocket" | head -1)
+fi
+
+if [ -n "$WEBSOCKET_PID_FOUND" ] && ps -p $WEBSOCKET_PID_FOUND > /dev/null 2>&1; then
+    # Verify it's actually listening on the port
+    WS_PORT="${WEBSOCKET_PORT:-8080}"
+    PORT_LISTENING=false
+    if command -v lsof &> /dev/null; then
+        if lsof -i :$WS_PORT -P -n | grep -q LISTEN; then
+            PORT_LISTENING=true
+        fi
+    elif command -v netstat &> /dev/null; then
+        if netstat -tuln 2>/dev/null | grep -q ":$WS_PORT "; then
+            PORT_LISTENING=true
+        fi
+    elif command -v ss &> /dev/null; then
+        if ss -tuln 2>/dev/null | grep -q ":$WS_PORT "; then
+            PORT_LISTENING=true
+        fi
+    else
+        # If we can't check the port, assume it's running if process exists
+        PORT_LISTENING=true
+    fi
+    
+    if [ "$PORT_LISTENING" = "true" ]; then
+        WEBSOCKET_STATUS="✅ Running (PID: $WEBSOCKET_PID_FOUND, Port: $WS_PORT)"
+    else
+        WEBSOCKET_STATUS="⚠️  Process running but port $WS_PORT not listening (PID: $WEBSOCKET_PID_FOUND)"
+        if [ -f /tmp/websocket.log ]; then
+            echo ""
+            echo "⚠️  WebSocket server process exists but port not listening. Last 20 lines of log:"
+            tail -20 /tmp/websocket.log | sed 's/^/   /'
+            echo ""
+        fi
+    fi
 else
     WEBSOCKET_STATUS="❌ Stopped (will fall back to HTTP polling)"
     # Show last few lines of log if available
@@ -968,6 +1417,20 @@ else
         echo "⚠️  WebSocket server failed to start. Last 20 lines of log:"
         tail -20 /tmp/websocket.log | sed 's/^/   /'
         echo ""
+        # Check for common errors
+        if grep -q "EADDRINUSE\|port.*already\|already in use" /tmp/websocket.log 2>/dev/null; then
+            echo "   💡 Port conflict detected - another process may be using the WebSocket port"
+        fi
+        if grep -q "Redis\|redis\|ECONNREFUSED" /tmp/websocket.log 2>/dev/null; then
+            echo "   💡 Redis connection issue detected - check Redis is running and accessible"
+        fi
+        if grep -q "Error\|error\|Exception\|exception" /tmp/websocket.log 2>/dev/null; then
+            echo "   💡 Check the errors above for specific issues"
+        fi
+    else
+        echo ""
+        echo "   ℹ️  No log file found - server may not have attempted to start"
+        echo "   💡 Check that /app/superset-websocket directory exists and is accessible"
     fi
 fi
 
@@ -976,6 +1439,124 @@ echo "  - Celery Worker:     $CELERY_WORKER_STATUS"
 echo "  - Celery Beat:       $CELERY_BEAT_STATUS"
 echo "  - WebSocket Server:  $WEBSOCKET_STATUS"
 echo ""
+
+# Show async module verification summary if Celery worker is running
+# CRITICAL: This check is non-fatal - it must not cause the script to exit
+# We temporarily disable set -e to ensure errors don't stop startup
+if [ -n "$CELERY_WORKER_PID" ] && ps -p $CELERY_WORKER_PID > /dev/null 2>&1 || pgrep -f "celery.*worker" > /dev/null; then
+    echo "🔍 Async Query Module Status:"
+    echo "  - Checking async query task registration..."
+    
+    # Temporarily disable exit on error for this check (non-fatal)
+    set +e
+    ASYNC_SUMMARY=$(python -c "
+import sys
+import os
+sys.path.insert(0, '/app')
+os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
+try:
+    # Import config first to ensure CeleryConfig is loaded
+    import custom_superset_config
+    
+    # Create Flask app to ensure app context exists (needed for some imports)
+    from superset import create_app
+    flask_app = create_app()
+    
+    # Import Celery app
+    # CRITICAL: celery_app.py now imports async_queries, so tasks should be registered
+    from superset.tasks.celery_app import app
+    print('  ✅ Celery app imported (async_queries should be imported via celery_app.py)')
+    
+    # Load Celery config to ensure imports are processed
+    with flask_app.app_context():
+        app.config_from_object(custom_superset_config.CeleryConfig)
+        print('  ✅ Celery config loaded')
+        
+        # Explicitly import async_queries module again to ensure tasks are registered
+        # This is a double-check since celery_app.py should have already imported it
+        try:
+            from superset.tasks import async_queries
+            print('  ✅ async_queries module imported directly')
+            # Access the tasks to ensure they're registered
+            _ = async_queries.load_chart_data_into_cache
+            _ = async_queries.load_explore_json_into_cache
+            print('  ✅ async_queries tasks accessed')
+        except Exception as import_err:
+            print(f'  ⚠️  Error importing async_queries: {import_err}')
+            import traceback
+            traceback.print_exc()
+    
+    # Now check registered tasks
+    registered_tasks = list(app.tasks.keys())
+    print(f'  📋 Total registered tasks: {len(registered_tasks)}')
+    
+    # Check for async query tasks
+    required_tasks = [
+        'superset.tasks.async_queries.load_chart_data_into_cache',
+        'superset.tasks.async_queries.load_explore_json_into_cache',
+    ]
+    
+    found_count = sum(1 for task in required_tasks if task in registered_tasks)
+    if found_count == len(required_tasks):
+        print('  ✅ All async query tasks registered (charts & dashboards)')
+    elif found_count > 0:
+        print(f'  ⚠️  Partial: {found_count}/{len(required_tasks)} async query tasks registered')
+        print('  ⚠️  Missing tasks:')
+        for task in required_tasks:
+            if task not in registered_tasks:
+                print(f'     - {task}')
+    else:
+        print('  ❌ No async query tasks registered!')
+        print('  ⚠️  Missing tasks:')
+        for task in required_tasks:
+            print(f'     - {task}')
+        print('  💡 Check that superset.tasks.async_queries is imported in celery_app.py')
+        print('  💡 Also verify that celery_app.py imports async_queries module')
+        # Show some sample task names for debugging
+        if len(registered_tasks) > 0:
+            print('  📋 Sample registered tasks (first 5):')
+            for task in list(registered_tasks)[:5]:
+                print(f'     - {task}')
+    
+    # Check GLOBAL_ASYNC_QUERIES (simpler check without app context)
+    try:
+        # Check environment variable first (simpler, no app context needed)
+        env_value = os.getenv('GLOBAL_ASYNC_QUERIES', '').lower()
+        if env_value in ('true', '1', 'yes'):
+            print('  ✅ GLOBAL_ASYNC_QUERIES: Enabled via env var (chart/dashboard queries will run async)')
+        elif env_value in ('false', '0', 'no'):
+            print('  ℹ️  GLOBAL_ASYNC_QUERIES: Disabled via env var (queries run synchronously)')
+        else:
+            # Check config (requires app context)
+            with flask_app.app_context():
+                from superset import config as superset_config
+                feature_flags = getattr(superset_config, 'FEATURE_FLAGS', {})
+                global_async = feature_flags.get('GLOBAL_ASYNC_QUERIES', False)
+                if global_async:
+                    print('  ✅ GLOBAL_ASYNC_QUERIES: Enabled (chart/dashboard queries will run async)')
+                else:
+                    print('  ℹ️  GLOBAL_ASYNC_QUERIES: Disabled (queries run synchronously)')
+    except Exception as cfg_err:
+        # Don't fail if we can't check config
+        print(f'  ⚠️  Could not check GLOBAL_ASYNC_QUERIES: {cfg_err}')
+    
+    # Don't exit - just print and let script continue
+    print('  ✅ Verification complete')
+except Exception as e:
+    print(f'  ⚠️  Could not verify async tasks: {e}')
+    import traceback
+    traceback.print_exc()
+    # Don't exit - this is a non-fatal check
+" 2>&1)
+    ASYNC_CHECK_EXIT_CODE=$?
+    # Re-enable exit on error
+    set -e
+    
+    # Always show the summary, even if the check failed
+    echo "$ASYNC_SUMMARY" | sed 's/^/   /' 2>/dev/null || echo "   ⚠️  Could not verify async query status"
+    echo ""
+fi
+
 echo "📝 Logs:"
 echo "  - Flask:           stdout/stderr"
 echo "  - Celery Worker:   /tmp/celery_worker.log (max ${CELERY_WORKER_LOG_MAX_SIZE:-10485760} bytes, auto-rotates)"

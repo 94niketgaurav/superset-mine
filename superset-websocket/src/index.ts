@@ -399,6 +399,22 @@ export const httpUpgrade = (
   socket: net.Socket,
   head: Buffer,
 ) => {
+  const rawUrl = request.url as string;
+  const url = new URL(rawUrl as string, `http://${request.headers.host}`);
+  
+  // Support both /insights and / paths for WebSocket connections
+  // This allows the frontend to use /insights prefix for consistency
+  const pathname = url.pathname;
+  const isInsightsPath = pathname.startsWith('/insights');
+  const isRootPath = pathname === '/' || pathname === '';
+  
+  // Only accept /insights or / paths
+  if (!isInsightsPath && !isRootPath) {
+    logger.warn(`Rejected WebSocket connection: invalid path ${pathname}`);
+    socket.destroy();
+    return;
+  }
+  
   try {
     readChannelId(request);
   } catch (err) {
