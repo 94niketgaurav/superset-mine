@@ -17,7 +17,7 @@
  * under the License.
  */
 /* eslint camelcase: 0 */
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import PropTypes from 'prop-types';
 import { bindActionCreators } from 'redux';
 import { connect } from 'react-redux';
@@ -302,23 +302,33 @@ function ExploreViewContainer(props) {
 
   const handlePopstate = useCallback(() => {
     const formData = window.history.state;
+    // CRITICAL: Guard against undefined chart
+    if (!props.chart?.id && props.chart?.id !== 0) {
+      console.warn(`⚠️ [Explore] Cannot post chart form data: chart.id is undefined`);
+      return;
+    }
     if (formData && Object.keys(formData).length) {
       props.actions.setExploreControls(formData);
       props.actions.postChartFormData(
         formData,
         props.force,
         props.timeout,
-        props.chart.id,
+        props.chart?.id ?? 0,
       );
     }
-  }, [props.actions, props.chart.id, props.timeout]);
+  }, [props.actions, props.chart?.id, props.timeout]);
 
   const onQuery = useCallback(() => {
+    // CRITICAL: Guard against undefined chart
+    if (!props.chart?.id && props.chart?.id !== 0) {
+      console.warn(`⚠️ [Explore] Cannot trigger query: chart.id is undefined`);
+      return;
+    }
     props.actions.setForceQuery(false);
-    props.actions.triggerQuery(true, props.chart.id);
+    props.actions.triggerQuery(true, props.chart?.id ?? 0);
     addHistory();
     setLastQueriedControls(props.controls);
-  }, [props.controls, addHistory, props.actions, props.chart.id]);
+  }, [props.controls, addHistory, props.actions, props.chart?.id]);
 
   const handleKeydown = useCallback(
     event => {
@@ -404,41 +414,238 @@ function ExploreViewContainer(props) {
     }
   }, [isDynamicPluginLoading]);
 
+  // CRITICAL: Use ref to track if we've already triggered the initial query
+  // This prevents infinite loops when props.controls changes on every render
+  const hasTriggeredInitialQueryRef = useRef(false);
+  const prevControlsValuesStrRef = useRef(null);
+  const prevChartIdRef = useRef(props.chart?.id);
+  
+  // CRITICAL: Only run this effect once on mount or when chart ID changes
+  // Do NOT include props.controls in dependency array - it changes on every render!
   useEffect(() => {
-    const hasError = Object.values(props.controls).some(
+    // Reset if chart ID changed (including 0 -> undefined or undefined -> 0 transitions)
+    const currentChartId = props.chart?.id ?? 0;
+    const prevChartId = prevChartIdRef.current ?? 0;
+    
+    if (prevChartId !== currentChartId) {
+      console.log(
+        `🔄 [Explore] Chart ID changed: ${prevChartId} → ${currentChartId}, resetting query trigger`
+      );
+      hasTriggeredInitialQueryRef.current = false;
+      prevControlsValuesStrRef.current = null;
+      prevChartIdRef.current = currentChartId;
+    }
+    
+    // Skip if we've already triggered for this chart
+    if (hasTriggeredInitialQueryRef.current) {
+      return;
+    }
+    
+    // Log controls state for debugging
+    const controlsKeys = Object.keys(props.controls || {});
+    const controlsWithErrors = Object.values(props.controls || {}).filter(
       control =>
         control.validationErrors && control.validationErrors.length > 0,
     );
-    if (!hasError) {
-      props.actions.triggerQuery(true, props.chart.id);
+    
+    // Check if controls are ready (at least some controls exist)
+    const controlsReady = controlsKeys.length > 0;
+    
+    // Serialize control VALUES (not keys) for comparison
+    const currentControlsValuesStr = JSON.stringify(
+      Object.keys(props.controls || {}).map(key => ({
+        key,
+        value: props.controls[key]?.value,
+        hasErrors: (props.controls[key]?.validationErrors?.length || 0) > 0,
+      })).sort((a, b) => a.key.localeCompare(b.key))
+    );
+    
+    // Only proceed if controls values actually changed
+    if (prevControlsValuesStrRef.current === currentControlsValuesStr) {
+      return; // No change, skip
     }
-  }, []);
+    
+    prevControlsValuesStrRef.current = currentControlsValuesStr;
+    
+    console.log(
+      `🔍 [Explore] Controls check: controls=${controlsKeys.length}, ` +
+      `errors=${controlsWithErrors.length}, chart.id=${props.chart?.id}, ` +
+      `controlsReady=${controlsReady}, datasource=${props.datasource?.name || 'none'}`
+    );
+    
+    if (controlsWithErrors.length > 0) {
+      console.warn(
+        '⚠️ [Explore] Validation errors preventing chart data load:',
+        controlsWithErrors.map(c => ({
+          name: c.name,
+          errors: c.validationErrors,
+        }))
+      );
+    }
+    
+    // For Query datasources from SQL Lab, controls might not be fully initialized
+    // but we should still try to trigger the query
+    const hasError = controlsWithErrors.length > 0;
+    const isQueryDatasource = props.datasource?.type === 'query' || 
+                            (props.form_data?.datasource && 
+                            String(props.form_data.datasource).includes('__query'));
+    
+    // CRITICAL: For SQL Lab query datasources, always trigger query even with validation errors
+    // Some controls might have errors but the query should still run
+    if (isQueryDatasource && controlsReady) {
+      console.log(
+        `⚠️ [Explore] Query datasource detected (SQL Lab) - triggering query:`,
+        {
+          chartId: props.chart?.id ?? 0,
+          datasource: props.datasource?.name,
+          datasourceType: props.datasource?.type,
+          controlsCount: controlsKeys.length,
+          validationErrors: controlsWithErrors.length,
+          validationErrorDetails: controlsWithErrors.map(c => ({
+            name: c.name,
+            errors: c.validationErrors,
+          })),
+        }
+      );
+      props.actions.triggerQuery(true, props.chart?.id ?? 0);
+      hasTriggeredInitialQueryRef.current = true;
+    } else if (!hasError && controlsReady) {
+      console.log(
+        `✅ [Explore] Triggering chart query (initial):`,
+        {
+          chartId: props.chart?.id ?? 0,
+          datasource: props.datasource?.name,
+          datasourceType: props.datasource?.type,
+          controlsCount: controlsKeys.length,
+          validationErrors: controlsWithErrors.length,
+        }
+      );
+      props.actions.triggerQuery(true, props.chart?.id ?? 0);
+      hasTriggeredInitialQueryRef.current = true;
+    } else {
+      console.warn(
+        `❌ [Explore] Not triggering chart query:`,
+        {
+          chartId: props.chart?.id ?? 0,
+          hasError,
+          controlsReady,
+          isQueryDatasource,
+          controlsCount: controlsKeys.length,
+          validationErrors: controlsWithErrors.length,
+          validationErrorDetails: controlsWithErrors.map(c => ({
+            name: c.name,
+            errors: c.validationErrors,
+          })),
+        }
+      );
+    }
+  }, [props.chart?.id, props.datasource?.type, props.form_data?.datasource, props.actions]);
 
+  // CRITICAL: Use ref to track previous latestQueryFormData to stabilize callback
+  const prevLatestQueryFormDataStrForCallbackRef = useRef(null);
+  const prevControlsValuesForCallbackRef = useRef(null);
+  
+  // CRITICAL: Update refs when values change (without causing re-renders)
+  const currentLatestQueryFormDataStr = props.chart?.latestQueryFormData
+    ? JSON.stringify(props.chart.latestQueryFormData)
+    : null;
+  const currentControlsValuesStr = JSON.stringify(
+    Object.keys(props.controls || {}).map(key => ({
+      key,
+      value: props.controls[key]?.value,
+    })).sort((a, b) => a.key.localeCompare(b.key))
+  );
+  
+  // Update refs if values changed (for comparison in callback)
+  if (prevLatestQueryFormDataStrForCallbackRef.current !== currentLatestQueryFormDataStr) {
+    prevLatestQueryFormDataStrForCallbackRef.current = currentLatestQueryFormDataStr;
+  }
+  if (prevControlsValuesForCallbackRef.current !== currentControlsValuesStr) {
+    prevControlsValuesForCallbackRef.current = currentControlsValuesStr;
+  }
+  
   const reRenderChart = useCallback(
     controlsChanged => {
+      // CRITICAL: Guard against undefined latestQueryFormData to prevent infinite loops
+      const baseFormData = props.chart?.latestQueryFormData || {};
       const newQueryFormData = controlsChanged
         ? {
-            ...props.chart.latestQueryFormData,
+            ...baseFormData,
             ...getFormDataFromControls(pick(props.controls, controlsChanged)),
           }
         : getFormDataFromControls(props.controls);
-      props.actions.updateQueryFormData(newQueryFormData, props.chart.id);
-      props.actions.renderTriggered(new Date().getTime(), props.chart.id);
-      addHistory();
+      
+      // Serialize to check if form data actually changed
+      const newFormDataStr = JSON.stringify(newQueryFormData);
+      const prevFormDataStr = prevLatestQueryFormDataStrForCallbackRef.current;
+      
+      // Only update if form data actually changed (prevents infinite loops)
+      if (newFormDataStr !== prevFormDataStr) {
+        console.log(
+          `📊 [Explore] Re-rendering chart with new form data:`,
+          {
+            chartId: props.chart?.id,
+            controlsChanged: controlsChanged?.length || 0,
+            hasFormDataChange: true,
+          }
+        );
+        props.actions.updateQueryFormData(newQueryFormData, props.chart?.id ?? 0);
+        props.actions.renderTriggered(new Date().getTime(), props.chart?.id ?? 0);
+        addHistory();
+        prevLatestQueryFormDataStrForCallbackRef.current = newFormDataStr;
+      } else {
+        console.log(
+          `⏭️ [Explore] Skipping re-render - form data unchanged:`,
+          {
+            chartId: props.chart?.id,
+            controlsChanged: controlsChanged?.length || 0,
+          }
+        );
+      }
     },
     [
       addHistory,
       props.actions,
-      props.chart.id,
-      props.chart.latestQueryFormData,
-      props.controls,
+      props.chart?.id,
+      // CRITICAL: Don't include refs or their .current values in dependency array
+      // Refs are stable and don't change, and .current values don't trigger re-renders
+      // We check the values inside the callback, so we don't need them in dependencies
     ],
   );
 
   // effect to run when controls change
+  // CRITICAL: Use serialized controls for comparison to prevent infinite loops
+  // props.controls is a new object reference from Redux on every render
+  const prevControlsValuesForRerenderRef = useRef(null);
+  const prevOwnStateRef = useRef(props.ownState);
+  
+  // CRITICAL: Use a ref-based approach - don't include props.controls in dependency array
+  // Check control values on every render but only act if they actually changed
   useEffect(() => {
+    // Serialize current controls for comparison
+    const currentControlsStr = JSON.stringify(
+      Object.keys(props.controls || {}).map(key => ({
+        key,
+        value: props.controls[key]?.value,
+      })).sort((a, b) => a.key.localeCompare(b.key))
+    );
+    
+    // Check if ownState changed
+    const ownStateChanged = prevOwnStateRef.current !== props.ownState;
+    if (ownStateChanged) {
+      prevOwnStateRef.current = props.ownState;
+    }
+    
+    // Only proceed if controls actually changed (value comparison, not reference)
+    if (prevControlsValuesForRerenderRef.current === currentControlsStr && !ownStateChanged) {
+      return; // No change, skip
+    }
+    
+    prevControlsValuesForRerenderRef.current = currentControlsStr;
+    
     if (
       previousControls &&
+      props.chart?.latestQueryFormData &&
       props.chart.latestQueryFormData.viz_type === props.controls.viz_type.value
     ) {
       if (
@@ -464,10 +671,25 @@ function ExploreViewContainer(props) {
         key => props.controls[key].renderTrigger,
       );
       if (displayControlsChanged.length > 0) {
+        console.log(
+          `🔄 [Explore] Control values changed, re-rendering chart:`,
+          {
+            chartId: props.chart?.id,
+            changedControls: displayControlsChanged,
+          }
+        );
         reRenderChart(displayControlsChanged);
       }
     }
-  }, [props.controls, props.ownState]);
+  }, [
+    // CRITICAL: Only include stable dependencies - NOT props.controls!
+    props.ownState,
+    previousControls,
+    props.chart?.latestQueryFormData,
+    props.form_data?.datasource,
+    reRenderChart,
+    fetchDatasourceMetadata,
+  ]);
 
   const chartIsStale = useMemo(() => {
     if (lastQueriedControls) {
@@ -504,12 +726,27 @@ function ExploreViewContainer(props) {
     }
   });
 
+  // CRITICAL: Use ref to track previous ownState to prevent infinite loops
+  // Note: prevOwnStateRef is already declared above for the controls change effect
   useEffect(() => {
-    if (props.ownState !== undefined) {
+    // Only trigger if ownState actually changed (not just reference)
+    if (
+      props.ownState !== undefined &&
+      prevOwnStateRef.current !== props.ownState
+    ) {
+      console.log(
+        `📊 [Explore] ownState changed, triggering query and re-render:`,
+        {
+          chartId: props.chart?.id,
+          prevOwnState: prevOwnStateRef.current,
+          newOwnState: props.ownState,
+        }
+      );
+      prevOwnStateRef.current = props.ownState;
       onQuery();
       reRenderChart();
     }
-  }, [props.ownState]);
+  }, [props.ownState, onQuery, reRenderChart, props.chart?.id]);
 
   if (chartIsStale) {
     props.actions.logEvent(LOG_ACTIONS_CHANGE_EXPLORE_CONTROLS);

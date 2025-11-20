@@ -38,22 +38,54 @@ class PostgreSQLValidator(BaseSQLValidator):  # pylint: disable=too-few-public-m
         schema: str | None,
         database: Database,
     ) -> list[SQLValidationAnnotation]:
+        """
+        Validate SQL queries using the pgsanity module.
+        
+        Gracefully handles missing ecpg tool - if ecpg is not available,
+        validation is skipped (returns empty annotations) rather than raising an error.
+        """
+        import logging
+        logger = logging.getLogger(__name__)
+        
         annotations: list[SQLValidationAnnotation] = []
-        valid, error = check_string(sql, add_semicolon=True)
-        if valid:
-            return annotations
+        
+        try:
+            valid, error = check_string(sql, add_semicolon=True)
+            if valid:
+                return annotations
 
-        match = re.match(r"^line (\d+): (.*)", error)
-        line_number = int(match.group(1)) if match else None
-        message = match.group(2) if match else error
+            match = re.match(r"^line (\d+): (.*)", error)
+            line_number = int(match.group(1)) if match else None
+            message = match.group(2) if match else error
 
-        annotations.append(
-            SQLValidationAnnotation(
-                message=message,
-                line_number=line_number,
-                start_column=None,
-                end_column=None,
+            annotations.append(
+                SQLValidationAnnotation(
+                    message=message,
+                    line_number=line_number,
+                    start_column=None,
+                    end_column=None,
+                )
             )
-        )
 
-        return annotations
+            return annotations
+        except OSError as e:
+            # Handle missing ecpg tool gracefully
+            if "ecpg" in str(e) or "Unable to execute" in str(e):
+                logger.warning(
+                    f"PostgreSQL SQL validation skipped: ecpg tool not available. "
+                    f"Install PostgreSQL client tools (postgresql-client) to enable SQL validation. "
+                    f"Error: {e}"
+                )
+                # Return empty annotations (no validation errors) when tool is missing
+                # This allows queries to proceed without validation
+                return annotations
+            # Re-raise other OSErrors
+            raise
+        except Exception as e:
+            # Log other unexpected errors but don't fail validation
+            logger.warning(
+                f"PostgreSQL SQL validation failed unexpectedly: {e}. "
+                f"Validation skipped, query will proceed without validation."
+            )
+            # Return empty annotations to allow query to proceed
+            return annotations

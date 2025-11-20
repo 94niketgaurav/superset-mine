@@ -271,20 +271,27 @@ const ResultSet = ({
     const openInNewWindow = clickEvent.metaKey;
     logAction(LOG_ACTIONS_SQLLAB_CREATE_CHART, {});
     if (results?.query_id) {
-      const key = await postFormData(results.query_id, 'query', {
-        ...EXPLORE_CHART_DEFAULT,
-        datasource: `${results.query_id}__query`,
-        ...{
-          all_columns: results.columns.map(column => column.column_name),
-        },
-      });
-      const url = mountExploreUrl(null, {
-        [URL_PARAMS.formDataKey.name]: key,
-      });
-      if (openInNewWindow) {
-        window.open(url, '_blank', 'noreferrer');
-      } else {
-        history.push(url);
+      try {
+        const key = await postFormData(results.query_id, 'query', {
+          ...EXPLORE_CHART_DEFAULT,
+          datasource: `${results.query_id}__query`,
+          ...{
+            all_columns: results.columns.map(column => column.column_name),
+          },
+        });
+        const url = mountExploreUrl(null, {
+          [URL_PARAMS.formDataKey.name]: key,
+        });
+        if (openInNewWindow) {
+          window.open(url, '_blank', 'noreferrer');
+        } else {
+          history.push(url);
+        }
+      } catch (error) {
+        console.error('Error creating chart from SQL Lab results:', error);
+        addDangerToast(
+          t('Failed to create chart. Please check the browser console for details.')
+        );
       }
     } else {
       addDangerToast(t('Unable to create chart without a query id.'));

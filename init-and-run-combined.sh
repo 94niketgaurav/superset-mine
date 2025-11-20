@@ -479,15 +479,16 @@ for i in {1..5}; do
             # ========================
             # NOTE: These checks are non-fatal - they won't cause the script to exit
             # We disable set -e temporarily to ensure errors don't stop startup
-            echo ""
-            echo "🔍 Verifying Celery worker connection and async modules..."
+            # COMMENTED OUT: Verification logs disabled per user request
+            # echo ""
+            # echo "🔍 Verifying Celery worker connection and async modules..."
             sleep 3  # Give worker time to fully initialize
             
             # Temporarily disable exit on error for verification checks
             set +e
             
             # Check 1: Verify worker is connected to broker (non-fatal)
-            echo "   Checking broker connection..."
+            # echo "   Checking broker connection..."
             BROKER_CHECK=$(python -c "
 import sys
 import os
@@ -497,23 +498,27 @@ try:
     from superset.tasks.celery_app import app
     inspect = app.control.inspect()
     active_workers = inspect.active()
-    if active_workers:
-        print('✅ Worker connected to broker')
-        print(f'   Active workers: {len(active_workers)}')
-    else:
-        print('⚠️  No active workers found (may still be initializing)')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # if active_workers:
+    #     print('✅ Worker connected to broker')
+    #     print(f'   Active workers: {len(active_workers)}')
+    # else:
+    #     print('⚠️  No active workers found (may still be initializing)')
 except Exception as e:
-    print(f'⚠️  Could not verify broker connection: {e}')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print(f'⚠️  Could not verify broker connection: {e}')
+    pass
 " 2>&1)
-            if echo "$BROKER_CHECK" | grep -q "✅ Worker connected"; then
-                echo "$BROKER_CHECK" | sed 's/^/   /'
-            else
-                echo "   ⚠️  Broker connection check inconclusive (worker may still be initializing)"
-                echo "$BROKER_CHECK" | sed 's/^/      /' 2>/dev/null || true
-            fi
+            # COMMENTED OUT: Verification logs disabled per user request
+            # if echo "$BROKER_CHECK" | grep -q "✅ Worker connected"; then
+            #     echo "$BROKER_CHECK" | sed 's/^/   /'
+            # else
+            #     echo "   ⚠️  Broker connection check inconclusive (worker may still be initializing)"
+            #     echo "$BROKER_CHECK" | sed 's/^/      /' 2>/dev/null || true
+            # fi
             
             # Check 2: Verify async query tasks are registered (non-fatal)
-            echo "   Checking async query task registration..."
+            # echo "   Checking async query task registration..."
             TASK_CHECK=$(python -c "
 import sys
 import os
@@ -522,42 +527,46 @@ os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
 try:
     # Import config first to ensure CeleryConfig is loaded
     import custom_superset_config
-    print('✅ Config loaded')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print('✅ Config loaded')
     
     # Create Flask app first to ensure app context exists
     # This is needed because async_queries module accesses current_app.config at import time
     from superset import create_app
     flask_app = create_app()
-    print('✅ Flask app created')
+    # print('✅ Flask app created')
     
     # Now import Celery app (it will use the Flask app we just created)
     # CRITICAL: celery_app.py now imports async_queries, so tasks should be registered
     from superset.tasks.celery_app import app
-    print('✅ Celery app imported (async_queries should be imported via celery_app.py)')
+    # print('✅ Celery app imported (async_queries should be imported via celery_app.py)')
     
     # Force Celery to load tasks from imports by accessing the config
     # This ensures tasks are registered
     with flask_app.app_context():
         app.config_from_object(custom_superset_config.CeleryConfig)
-        print('✅ Celery config loaded')
+        # print('✅ Celery config loaded')
         
         # Explicitly import async_queries module again to ensure tasks are registered
         # This is a double-check since celery_app.py should have already imported it
         try:
             from superset.tasks import async_queries
-            print('✅ async_queries module imported directly')
+            # print('✅ async_queries module imported directly')
             # Access the tasks to ensure they're registered
             _ = async_queries.load_chart_data_into_cache
             _ = async_queries.load_explore_json_into_cache
-            print('✅ async_queries tasks accessed')
+            # print('✅ async_queries tasks accessed')
         except Exception as import_err:
-            print(f'⚠️  Error importing async_queries: {import_err}')
-            import traceback
-            traceback.print_exc()
+            # COMMENTED OUT: Verification logs disabled per user request
+            # print(f'⚠️  Error importing async_queries: {import_err}')
+            # import traceback
+            # traceback.print_exc()
+            pass
     
     # Now check registered tasks
     registered_tasks = list(app.tasks.keys())
-    print(f'📋 Total registered tasks: {len(registered_tasks)}')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print(f'📋 Total registered tasks: {len(registered_tasks)}')
     
     # Check for async query tasks
     # Tasks can be registered with different naming patterns:
@@ -606,81 +615,91 @@ try:
         if not found:
             missing_tasks.append(task_name)
     
-    if found_tasks:
-        print('✅ Async query tasks registered:')
-        for task in found_tasks:
-            print(f'   - {task}')
-    else:
-        print('❌ No async query tasks found!')
-    
-    if missing_tasks:
-        print('⚠️  Missing async query tasks:')
-        for task in missing_tasks:
-            print(f'   - {task} (checked explicit name, full path, and partial matches)')
-        print('   💡 Check that superset.tasks.async_queries is imported in celery_app.py')
-        print('   💡 Also verify that celery_app.py imports async_queries module')
-        print('   💡 Ensure load_chart_data_into_cache and load_explore_json_into_cache are explicitly imported')
-    
-    # Also check for SQL Lab tasks
-    sql_lab_tasks = [t for t in registered_tasks if 'sql_lab' in t]
-    if sql_lab_tasks:
-        print(f'✅ SQL Lab tasks registered ({len(sql_lab_tasks)} tasks)')
-    
-    # Show some sample task names for debugging
-    if len(registered_tasks) > 0:
-        print('📋 Sample registered tasks (first 5):')
-        for task in list(registered_tasks)[:5]:
-            print(f'   - {task}')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # if found_tasks:
+    #     print('✅ Async query tasks registered:')
+    #     for task in found_tasks:
+    #         print(f'   - {task}')
+    # else:
+    #     print('❌ No async query tasks found!')
+    # 
+    # if missing_tasks:
+    #     print('⚠️  Missing async query tasks:')
+    #     for task in missing_tasks:
+    #         print(f'   - {task} (checked explicit name, full path, and partial matches)')
+    #     print('   💡 Check that superset.tasks.async_queries is imported in celery_app.py')
+    #     print('   💡 Also verify that celery_app.py imports async_queries module')
+    #     print('   💡 Ensure load_chart_data_into_cache and load_explore_json_into_cache are explicitly imported')
+    # 
+    # # Also check for SQL Lab tasks
+    # sql_lab_tasks = [t for t in registered_tasks if 'sql_lab' in t]
+    # if sql_lab_tasks:
+    #     print(f'✅ SQL Lab tasks registered ({len(sql_lab_tasks)} tasks)')
+    # 
+    # # Show some sample task names for debugging
+    # if len(registered_tasks) > 0:
+    #     print('📋 Sample registered tasks (first 5):')
+    #     for task in list(registered_tasks)[:5]:
+    #         print(f'   - {task}')
 except ImportError as e:
-    print(f'❌ Failed to import celery app: {e}')
-    import traceback
-    traceback.print_exc()
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print(f'❌ Failed to import celery app: {e}')
+    # import traceback
+    # traceback.print_exc()
+    pass
 except Exception as e:
-    print(f'⚠️  Error checking tasks: {e}')
-    import traceback
-    traceback.print_exc()
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print(f'⚠️  Error checking tasks: {e}')
+    # import traceback
+    # traceback.print_exc()
+    pass
 " 2>&1)
-            echo "$TASK_CHECK" | sed 's/^/   /' 2>/dev/null || true
-            if echo "$TASK_CHECK" | grep -q "❌"; then
-                echo "   ⚠️  Async query tasks not registered - async chart/dashboard queries will not work!"
-            fi
+            # COMMENTED OUT: Verification logs disabled per user request
+            # echo "$TASK_CHECK" | sed 's/^/   /' 2>/dev/null || true
+            # if echo "$TASK_CHECK" | grep -q "❌"; then
+            #     echo "   ⚠️  Async query tasks not registered - async chart/dashboard queries will not work!"
+            # fi
             
             # Check 3: Verify GLOBAL_ASYNC_QUERIES configuration (non-fatal)
-            echo "   Checking GLOBAL_ASYNC_QUERIES configuration..."
+            # echo "   Checking GLOBAL_ASYNC_QUERIES configuration..."
             ASYNC_CONFIG_CHECK=$(python -c "
 import sys
 import os
 sys.path.insert(0, '/app')
 os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
 try:
+    # COMMENTED OUT: Verification logs disabled per user request
     # Check environment variable first (simpler, no app context needed)
     env_value = os.getenv('GLOBAL_ASYNC_QUERIES', '').lower()
-    if env_value in ('true', '1', 'yes', 'on'):
-        print('✅ GLOBAL_ASYNC_QUERIES: Enabled via env var (chart/dashboard queries will run async)')
-    elif env_value in ('false', '0', 'no', 'off'):
-        print('ℹ️  GLOBAL_ASYNC_QUERIES: Disabled via env var (chart/dashboard queries will run synchronously)')
-    else:
-        # Try to read from config file
-        try:
-            import custom_superset_config
-            # GLOBAL_ASYNC_QUERIES is in FEATURE_FLAGS dict
-            feature_flags = getattr(custom_superset_config, 'FEATURE_FLAGS', {})
-            global_async = feature_flags.get('GLOBAL_ASYNC_QUERIES', False)
-            if global_async:
-                print('✅ GLOBAL_ASYNC_QUERIES: Enabled in config (chart/dashboard queries will run async)')
-            else:
-                print('ℹ️  GLOBAL_ASYNC_QUERIES: Disabled in config (chart/dashboard queries will run synchronously)')
-                print('   💡 To enable: Set GLOBAL_ASYNC_QUERIES=true in environment variables')
-        except Exception as cfg_e:
-            print(f'⚠️  Could not read config: {cfg_e}')
-            print('   💡 Set GLOBAL_ASYNC_QUERIES=true in environment variables to enable')
+    # if env_value in ('true', '1', 'yes', 'on'):
+    #     print('✅ GLOBAL_ASYNC_QUERIES: Enabled via env var (chart/dashboard queries will run async)')
+    # elif env_value in ('false', '0', 'no', 'off'):
+    #     print('ℹ️  GLOBAL_ASYNC_QUERIES: Disabled via env var (chart/dashboard queries will run synchronously)')
+    # else:
+    #     # Try to read from config file
+    #     try:
+    #         import custom_superset_config
+    #         # GLOBAL_ASYNC_QUERIES is in FEATURE_FLAGS dict
+    #         feature_flags = getattr(custom_superset_config, 'FEATURE_FLAGS', {})
+    #         global_async = feature_flags.get('GLOBAL_ASYNC_QUERIES', False)
+    #         if global_async:
+    #             print('✅ GLOBAL_ASYNC_QUERIES: Enabled in config (chart/dashboard queries will run async)')
+    #         else:
+    #             print('ℹ️  GLOBAL_ASYNC_QUERIES: Disabled in config (chart/dashboard queries will run synchronously)')
+    #             print('   💡 To enable: Set GLOBAL_ASYNC_QUERIES=true in environment variables')
+    #     except Exception as cfg_e:
+    #         print(f'⚠️  Could not read config: {cfg_e}')
+    #         print('   💡 Set GLOBAL_ASYNC_QUERIES=true in environment variables to enable')
 except Exception as e:
-    print(f'⚠️  Could not check GLOBAL_ASYNC_QUERIES: {e}')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print(f'⚠️  Could not check GLOBAL_ASYNC_QUERIES: {e}')
+    pass
 " 2>&1)
-            echo "$ASYNC_CONFIG_CHECK" | sed 's/^/   /' 2>/dev/null || true
+            # COMMENTED OUT: Verification logs disabled per user request
+            # echo "$ASYNC_CONFIG_CHECK" | sed 's/^/   /' 2>/dev/null || true
             
             # Check 4: Verify async_queries module can be imported (non-fatal)
-            echo "   Checking async_queries module import..."
+            # echo "   Checking async_queries module import..."
             MODULE_CHECK=$(python -c "
 import sys
 import os
@@ -688,30 +707,37 @@ sys.path.insert(0, '/app')
 os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
 try:
     from superset.tasks import async_queries
-    print('✅ async_queries module imported successfully')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print('✅ async_queries module imported successfully')
     
     # Check for key functions
-    if hasattr(async_queries, 'load_chart_data_into_cache'):
-        print('   ✅ load_chart_data_into_cache function found')
-    else:
-        print('   ❌ load_chart_data_into_cache function NOT found')
-    
-    if hasattr(async_queries, 'load_explore_json_into_cache'):
-        print('   ✅ load_explore_json_into_cache function found')
-    else:
-        print('   ❌ load_explore_json_into_cache function NOT found')
+    # if hasattr(async_queries, 'load_chart_data_into_cache'):
+    #     print('   ✅ load_chart_data_into_cache function found')
+    # else:
+    #     print('   ❌ load_chart_data_into_cache function NOT found')
+    # 
+    # if hasattr(async_queries, 'load_explore_json_into_cache'):
+    #     print('   ✅ load_explore_json_into_cache function found')
+    # else:
+    #     print('   ❌ load_explore_json_into_cache function NOT found')
 except ImportError as e:
-    print(f'❌ Failed to import async_queries module: {e}')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print(f'❌ Failed to import async_queries module: {e}')
+    pass
 except Exception as e:
-    print(f'⚠️  Error checking module: {e}')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print(f'⚠️  Error checking module: {e}')
+    pass
 " 2>&1)
-            echo "$MODULE_CHECK" | sed 's/^/   /' 2>/dev/null || true
+            # COMMENTED OUT: Verification logs disabled per user request
+            # echo "$MODULE_CHECK" | sed 's/^/   /' 2>/dev/null || true
             
             # Re-enable exit on error
             set -e
             
-            echo ""
-            echo "✅ Celery worker verification complete"
+            # COMMENTED OUT: Verification logs disabled per user request
+            # echo ""
+            # echo "✅ Celery worker verification complete"
             break
         fi
     fi
@@ -957,44 +983,84 @@ else
                 }
             fi
             
-            # Verify src/index.ts exists before trying to compile
+            # In production Docker images, src/ directory might not be copied
+            # Only dist/ is copied. So check for dist/index.js first.
+            # CRITICAL: Only try to build if src/index.ts exists - don't build if only tsconfig.json exists
             if [ ! -f "src/index.ts" ]; then
-                BUILD_ERROR="src/index.ts not found in $(pwd)"
-                echo "   ❌ $BUILD_ERROR"
-                echo "   💡 Current directory: $(pwd)"
-                echo "   💡 Files in current directory:"
-                ls -la | head -10 | sed 's/^/      /' || true
-            elif [ -f "tsconfig.json" ]; then
-                # Use tsconfig.json (preferred - it includes src/**/*)
-                if [ "$TSC_PATH" = "./node_modules/.bin/tsc" ] || [ "$TSC_PATH" = "./node_modules/typescript/bin/tsc" ]; then
-                    if bash -c "$TSC_PATH" 2>&1 && [ -f "dist/index.js" ]; then
+                # src/index.ts not found - this is normal in production Docker images
+                # Check if dist/index.js exists (pre-built from Dockerfile)
+                if [ -f "dist/index.js" ]; then
+                    BUILD_SUCCESS=true
+                    echo "   ✅ Using pre-built dist/index.js (src/ not available in production image)"
+                    BUILD_ERROR=""
+                else
+                    BUILD_ERROR="src/index.ts not found and dist/index.js not available"
+                    echo "   ❌ $BUILD_ERROR"
+                    echo "   💡 Current directory: $(pwd)"
+                    echo "   💡 Files in current directory:"
+                    ls -la | head -10 | sed 's/^/      /' || true
+                    echo "   💡 Note: tsconfig.json exists but src/index.ts is missing - cannot build without source files"
+                    echo "   💡 This indicates the Dockerfile build stage failed or dist/ was not copied correctly"
+                fi
+            elif [ -f "src/index.ts" ] && [ -f "tsconfig.json" ]; then
+                # Both src/index.ts and tsconfig.json exist - we can build
+                echo "   🔨 src/index.ts and tsconfig.json found - attempting build..."
+                # Try npm run build first (uses tsconfig.json)
+                if [ -f "package.json" ] && command -v npm &> /dev/null; then
+                    echo "   Trying npm run build..."
+                    if npm run build 2>&1 && [ -f "dist/index.js" ]; then
                         BUILD_SUCCESS=true
-                        echo "   ✅ Build succeeded using $TSC_PATH with tsconfig.json"
+                        echo "   ✅ Build succeeded using npm run build"
+                        BUILD_ERROR=""
                     else
-                        BUILD_ERROR="Direct tsc with tsconfig.json failed"
+                        echo "   ⚠️  npm run build failed or dist/index.js not created, trying direct tsc..."
+                        BUILD_ERROR="npm run build failed"
                     fi
-                elif [ "$TSC_PATH" = "tsc" ]; then
-                    if tsc 2>&1 && [ -f "dist/index.js" ]; then
-                        BUILD_SUCCESS=true
-                        echo "   ✅ Build succeeded using tsc with tsconfig.json"
-                    else
-                        BUILD_ERROR="tsc with tsconfig.json failed"
-                    fi
-                elif [ "$TSC_PATH" = "npx" ]; then
-                    if npx --yes -p typescript@latest tsc 2>&1 && [ -f "dist/index.js" ]; then
-                        BUILD_SUCCESS=true
-                        echo "   ✅ Build succeeded using npx tsc with tsconfig.json"
-                    elif npx --yes -p typescript tsc 2>&1 && [ -f "dist/index.js" ]; then
-                        BUILD_SUCCESS=true
-                        echo "   ✅ Build succeeded using npx typescript tsc with tsconfig.json"
-                    else
-                        BUILD_ERROR="npx tsc with tsconfig.json failed"
+                fi
+                
+                # If npm run build failed, try direct tsc
+                if [ "$BUILD_SUCCESS" != "true" ]; then
+                    if [ "$TSC_PATH" = "./node_modules/.bin/tsc" ] || [ "$TSC_PATH" = "./node_modules/typescript/bin/tsc" ]; then
+                        if bash -c "$TSC_PATH" 2>&1 && [ -f "dist/index.js" ]; then
+                            BUILD_SUCCESS=true
+                            echo "   ✅ Build succeeded using $TSC_PATH with tsconfig.json"
+                            BUILD_ERROR=""
+                        else
+                            BUILD_ERROR="Direct tsc with tsconfig.json failed"
+                        fi
+                    elif [ "$TSC_PATH" = "tsc" ]; then
+                        if tsc 2>&1 && [ -f "dist/index.js" ]; then
+                            BUILD_SUCCESS=true
+                            echo "   ✅ Build succeeded using tsc with tsconfig.json"
+                            BUILD_ERROR=""
+                        else
+                            BUILD_ERROR="tsc with tsconfig.json failed"
+                        fi
+                    elif [ "$TSC_PATH" = "npx" ]; then
+                        if npx --yes -p typescript@latest tsc 2>&1 && [ -f "dist/index.js" ]; then
+                            BUILD_SUCCESS=true
+                            echo "   ✅ Build succeeded using npx tsc with tsconfig.json"
+                            BUILD_ERROR=""
+                        elif npx --yes -p typescript tsc 2>&1 && [ -f "dist/index.js" ]; then
+                            BUILD_SUCCESS=true
+                            echo "   ✅ Build succeeded using npx typescript tsc with tsconfig.json"
+                            BUILD_ERROR=""
+                        else
+                            BUILD_ERROR="npx tsc with tsconfig.json failed"
+                        fi
                     fi
                 fi
             else
-                # No tsconfig.json - this shouldn't happen, but handle it
-                BUILD_ERROR="tsconfig.json not found in $(pwd)"
-                echo "   ❌ $BUILD_ERROR"
+                # No src/index.ts and no tsconfig.json - check if dist/index.js exists
+                if [ -f "dist/index.js" ]; then
+                    BUILD_SUCCESS=true
+                    echo "   ✅ Using pre-built dist/index.js (source files not in production image - this is normal)"
+                    BUILD_ERROR=""
+                else
+                    BUILD_ERROR="Source files (src/index.ts) not found and dist/index.js not available"
+                    echo "   ❌ $BUILD_ERROR"
+                    echo "   💡 This indicates the Dockerfile build stage failed or dist/ was not copied"
+                fi
             fi
         elif [ "$BUILD_SUCCESS" != "true" ] && [ -z "$TSC_PATH" ]; then
             BUILD_ERROR="TypeScript compiler not found (checked: npm run build, node_modules/.bin/tsc, tsc command, npx)"
@@ -1038,13 +1104,14 @@ else
                 WEBSOCKET_SHOULD_START=false
             fi
         else
-            # Attempt to use existing build if available
+            # Build failed - check if we can use existing dist/index.js
             if [ -f "dist/index.js" ]; then
-                echo "⚠️  Warning: Build failed, using existing build"
+                echo "⚠️  Warning: Build failed, but using existing dist/index.js"
                 if [ -n "$BUILD_ERROR" ]; then
                     echo "   Build error: ${BUILD_ERROR:0:200}..."
                     echo "   Build error: ${BUILD_ERROR:0:200}..." >> "$WEBSOCKET_LOG" 2>&1 || true
                 fi
+                BUILD_SUCCESS=true  # Mark as success since we have dist/index.js
             else
                 echo "❌ Error: Failed to build WebSocket server. Skipping."
                 if [ -n "$BUILD_ERROR" ]; then
@@ -1060,13 +1127,20 @@ else
                     echo "Files in directory:"
                     ls -la | head -20 || true
                     echo ""
-                    echo "Checking for TypeScript files:"
-                    find src -name "*.ts" -type f 2>/dev/null | head -10 || echo "No TypeScript files found"
+                    echo "   Checking for TypeScript files:"
+                    find src -name "*.ts" -type f 2>/dev/null | head -10 || echo "   No TypeScript files found (src/ not copied to production image - this is normal)"
                     echo ""
-                    echo "Checking for node_modules:"
-                    [ -d "node_modules" ] && echo "node_modules exists" || echo "node_modules NOT found"
-                    [ -f "package.json" ] && echo "package.json exists" || echo "package.json NOT found"
-                    [ -f "tsconfig.json" ] && echo "tsconfig.json exists" || echo "tsconfig.json NOT found"
+                    echo "   Checking for node_modules:"
+                    [ -d "node_modules" ] && echo "   node_modules exists" || echo "   node_modules NOT found"
+                    [ -f "package.json" ] && echo "   package.json exists" || echo "   package.json NOT found"
+                    [ -f "tsconfig.json" ] && echo "   tsconfig.json exists" || echo "   tsconfig.json NOT found (not copied to production image - this is normal if dist/index.js exists)"
+                    echo ""
+                    echo "   Checking for dist/index.js:"
+                    [ -f "dist/index.js" ] && echo "   dist/index.js EXISTS ✅" || echo "   dist/index.js NOT found ❌"
+                    if [ -f "dist/index.js" ]; then
+                        echo "   dist/index.js file size: $(stat -c%s dist/index.js 2>/dev/null || stat -f%z dist/index.js 2>/dev/null || echo 'unknown') bytes"
+                        echo "   dist/index.js first line: $(head -1 dist/index.js 2>/dev/null | head -c 100)"
+                    fi
                     echo ""
                 } >> "$WEBSOCKET_LOG" 2>&1 || true
                 WEBSOCKET_SHOULD_START=false
@@ -1443,9 +1517,11 @@ echo ""
 # Show async module verification summary if Celery worker is running
 # CRITICAL: This check is non-fatal - it must not cause the script to exit
 # We temporarily disable set -e to ensure errors don't stop startup
-if [ -n "$CELERY_WORKER_PID" ] && ps -p $CELERY_WORKER_PID > /dev/null 2>&1 || pgrep -f "celery.*worker" > /dev/null; then
-    echo "🔍 Async Query Module Status:"
-    echo "  - Checking async query task registration..."
+# COMMENTED OUT: Verification logs disabled per user request
+if false; then
+# if [ -n "$CELERY_WORKER_PID" ] && ps -p $CELERY_WORKER_PID > /dev/null 2>&1 || pgrep -f "celery.*worker" > /dev/null; then
+    # echo "🔍 Async Query Module Status:"
+    # echo "  - Checking async query task registration..."
     
     # Temporarily disable exit on error for this check (non-fatal)
     set +e
@@ -1465,96 +1541,120 @@ try:
     # Import Celery app
     # CRITICAL: celery_app.py now imports async_queries, so tasks should be registered
     from superset.tasks.celery_app import app
-    print('  ✅ Celery app imported (async_queries should be imported via celery_app.py)')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print('  ✅ Celery app imported (async_queries should be imported via celery_app.py)')
     
     # Load Celery config to ensure imports are processed
     with flask_app.app_context():
         app.config_from_object(custom_superset_config.CeleryConfig)
-        print('  ✅ Celery config loaded')
+        # print('  ✅ Celery config loaded')
         
         # Explicitly import async_queries module again to ensure tasks are registered
         # This is a double-check since celery_app.py should have already imported it
         try:
             from superset.tasks import async_queries
-            print('  ✅ async_queries module imported directly')
+            # print('  ✅ async_queries module imported directly')
             # Access the tasks to ensure they're registered
             _ = async_queries.load_chart_data_into_cache
             _ = async_queries.load_explore_json_into_cache
-            print('  ✅ async_queries tasks accessed')
+            # print('  ✅ async_queries tasks accessed')
         except Exception as import_err:
-            print(f'  ⚠️  Error importing async_queries: {import_err}')
-            import traceback
-            traceback.print_exc()
+            # COMMENTED OUT: Verification logs disabled per user request
+            # print(f'  ⚠️  Error importing async_queries: {import_err}')
+            # import traceback
+            # traceback.print_exc()
+            pass
     
     # Now check registered tasks
     registered_tasks = list(app.tasks.keys())
-    print(f'  📋 Total registered tasks: {len(registered_tasks)}')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print(f'  📋 Total registered tasks: {len(registered_tasks)}')
     
     # Check for async query tasks
-    required_tasks = [
+    # Tasks are registered with explicit names: 'load_chart_data_into_cache' and 'load_explore_json_into_cache'
+    # But Celery might also register them with full module paths
+    required_task_names = ['load_chart_data_into_cache', 'load_explore_json_into_cache']
+    required_task_paths = [
         'superset.tasks.async_queries.load_chart_data_into_cache',
         'superset.tasks.async_queries.load_explore_json_into_cache',
     ]
     
-    found_count = sum(1 for task in required_tasks if task in registered_tasks)
-    if found_count == len(required_tasks):
-        print('  ✅ All async query tasks registered (charts & dashboards)')
-    elif found_count > 0:
-        print(f'  ⚠️  Partial: {found_count}/{len(required_tasks)} async query tasks registered')
-        print('  ⚠️  Missing tasks:')
-        for task in required_tasks:
-            if task not in registered_tasks:
-                print(f'     - {task}')
-    else:
-        print('  ❌ No async query tasks registered!')
-        print('  ⚠️  Missing tasks:')
-        for task in required_tasks:
-            print(f'     - {task}')
-        print('  💡 Check that superset.tasks.async_queries is imported in celery_app.py')
-        print('  💡 Also verify that celery_app.py imports async_queries module')
-        # Show some sample task names for debugging
-        if len(registered_tasks) > 0:
-            print('  📋 Sample registered tasks (first 5):')
-            for task in list(registered_tasks)[:5]:
-                print(f'     - {task}')
-    
-    # Check GLOBAL_ASYNC_QUERIES (simpler check without app context)
-    try:
-        # Check environment variable first (simpler, no app context needed)
-        env_value = os.getenv('GLOBAL_ASYNC_QUERIES', '').lower()
-        if env_value in ('true', '1', 'yes'):
-            print('  ✅ GLOBAL_ASYNC_QUERIES: Enabled via env var (chart/dashboard queries will run async)')
-        elif env_value in ('false', '0', 'no'):
-            print('  ℹ️  GLOBAL_ASYNC_QUERIES: Disabled via env var (queries run synchronously)')
+    # Check both explicit names and full paths
+    found_count = 0
+    for task_name in required_task_names:
+        if task_name in registered_tasks:
+            found_count += 1
+        elif f'superset.tasks.async_queries.{task_name}' in registered_tasks:
+            found_count += 1
         else:
-            # Check config (requires app context)
-            with flask_app.app_context():
-                from superset import config as superset_config
-                feature_flags = getattr(superset_config, 'FEATURE_FLAGS', {})
-                global_async = feature_flags.get('GLOBAL_ASYNC_QUERIES', False)
-                if global_async:
-                    print('  ✅ GLOBAL_ASYNC_QUERIES: Enabled (chart/dashboard queries will run async)')
-                else:
-                    print('  ℹ️  GLOBAL_ASYNC_QUERIES: Disabled (queries run synchronously)')
-    except Exception as cfg_err:
-        # Don't fail if we can't check config
-        print(f'  ⚠️  Could not check GLOBAL_ASYNC_QUERIES: {cfg_err}')
+            # Also check if task name appears anywhere in registered tasks (flexible matching)
+            for registered_task in registered_tasks:
+                if task_name in registered_task or registered_task.endswith(f'.{task_name}'):
+                    found_count += 1
+                    break
     
-    # Don't exit - just print and let script continue
-    print('  ✅ Verification complete')
+    # COMMENTED OUT: Verification logs disabled per user request
+    # if found_count == len(required_task_names):
+    #     print('  ✅ All async query tasks registered (charts & dashboards)')
+    # elif found_count > 0:
+    #     print(f'  ⚠️  Partial: {found_count}/{len(required_tasks)} async query tasks registered')
+    #     print('  ⚠️  Missing tasks:')
+    #     for task in required_tasks:
+    #         if task not in registered_tasks:
+    #             print(f'     - {task}')
+    # else:
+    #     print('  ❌ No async query tasks registered!')
+    #     print('  ⚠️  Missing tasks:')
+    #     for task in required_tasks:
+    #         print(f'     - {task}')
+    #     print('  💡 Check that superset.tasks.async_queries is imported in celery_app.py')
+    #     print('  💡 Also verify that celery_app.py imports async_queries module')
+    #     # Show some sample task names for debugging
+    #     if len(registered_tasks) > 0:
+    #         print('  📋 Sample registered tasks (first 5):')
+    #         for task in list(registered_tasks)[:5]:
+    #             print(f'     - {task}')
+    # 
+    # # Check GLOBAL_ASYNC_QUERIES (simpler check without app context)
+    # try:
+    #     # Check environment variable first (simpler, no app context needed)
+    #     env_value = os.getenv('GLOBAL_ASYNC_QUERIES', '').lower()
+    #     if env_value in ('true', '1', 'yes'):
+    #         print('  ✅ GLOBAL_ASYNC_QUERIES: Enabled via env var (chart/dashboard queries will run async)')
+    #     elif env_value in ('false', '0', 'no'):
+    #         print('  ℹ️  GLOBAL_ASYNC_QUERIES: Disabled via env var (queries run synchronously)')
+    #     else:
+    #         # Check config (requires app context)
+    #         with flask_app.app_context():
+    #             from superset import config as superset_config
+    #             feature_flags = getattr(superset_config, 'FEATURE_FLAGS', {})
+    #             global_async = feature_flags.get('GLOBAL_ASYNC_QUERIES', False)
+    #             if global_async:
+    #                 print('  ✅ GLOBAL_ASYNC_QUERIES: Enabled (chart/dashboard queries will run async)')
+    #             else:
+    #                 print('  ℹ️  GLOBAL_ASYNC_QUERIES: Disabled (queries run synchronously)')
+    # except Exception as cfg_err:
+    #     # Don't fail if we can't check config
+    #     print(f'  ⚠️  Could not check GLOBAL_ASYNC_QUERIES: {cfg_err}')
+    # 
+    # # Don't exit - just print and let script continue
+    # print('  ✅ Verification complete')
 except Exception as e:
-    print(f'  ⚠️  Could not verify async tasks: {e}')
-    import traceback
-    traceback.print_exc()
+    # COMMENTED OUT: Verification logs disabled per user request
+    # print(f'  ⚠️  Could not verify async tasks: {e}')
+    # import traceback
+    # traceback.print_exc()
+    pass
     # Don't exit - this is a non-fatal check
 " 2>&1)
     ASYNC_CHECK_EXIT_CODE=$?
     # Re-enable exit on error
     set -e
     
+    # COMMENTED OUT: Verification logs disabled per user request
     # Always show the summary, even if the check failed
-    echo "$ASYNC_SUMMARY" | sed 's/^/   /' 2>/dev/null || echo "   ⚠️  Could not verify async query status"
-    echo ""
+    # echo "$ASYNC_SUMMARY" | sed 's/^/   /' 2>/dev/null || echo "   ⚠️  Could not verify async query status"
+    # echo ""
 fi
 
 echo "📝 Logs:"

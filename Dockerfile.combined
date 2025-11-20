@@ -264,6 +264,7 @@ RUN apt-get update && apt-get install -y \
     default-libmysqlclient-dev \
     libmariadb3 \
     pkg-config \
+    postgresql-client \
     gnupg \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -361,12 +362,29 @@ RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
 # Install Playwright and optionally setup headless browsers
 ARG INCLUDE_CHROMIUM="true"
 ARG INCLUDE_FIREFOX="false"
+# Increase HTTP timeout for large downloads (playwright is ~44MB)
+# Default is 30s, increase to 300s (5 minutes) for slow networks
+ENV UV_HTTP_TIMEOUT=300
 RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
     if [ "$INCLUDE_CHROMIUM" = "true" ] || [ "$INCLUDE_FIREFOX" = "true" ]; then \
-        uv pip install playwright && \
+        echo "Installing Playwright (this may take a few minutes due to large download size ~44MB)..." && \
+        for i in 1 2 3; do \
+            if uv pip install playwright; then \
+                echo "Playwright package installed successfully"; \
+                break; \
+            else \
+                echo "Attempt $i failed, retrying..." && \
+                if [ $i -eq 3 ]; then \
+                    echo "Failed to install playwright after 3 attempts"; \
+                    exit 1; \
+                fi && \
+                sleep 5; \
+            fi; \
+        done && \
         playwright install-deps && \
         if [ "$INCLUDE_CHROMIUM" = "true" ]; then playwright install chromium; fi && \
-        if [ "$INCLUDE_FIREFOX" = "true" ]; then playwright install firefox; fi; \
+        if [ "$INCLUDE_FIREFOX" = "true" ]; then playwright install firefox; fi && \
+        echo "Playwright installation completed successfully"; \
     else \
         echo "Skipping browser installation"; \
     fi
@@ -378,10 +396,11 @@ COPY --from=superset-node /app/superset/static/assets superset/static/assets
 COPY --from=superset-node /app/superset/translations superset/translations
 
 # Copy WebSocket server files from build stage
-# Copy the built dist, package files, and node_modules (production dependencies)
+# Copy the built dist, package files, node_modules, and tsconfig.json (for runtime rebuilds if needed)
 COPY --from=websocket-build /app/superset-websocket/dist ./superset-websocket/dist
 COPY --from=websocket-build /app/superset-websocket/package*.json ./superset-websocket/
 COPY --from=websocket-build /app/superset-websocket/node_modules ./superset-websocket/node_modules
+COPY --from=websocket-build /app/superset-websocket/tsconfig.json ./superset-websocket/tsconfig.json
 COPY superset-websocket/extend-jwt-secret.sh ./superset-websocket/
 RUN chmod +x ./superset-websocket/extend-jwt-secret.sh
 
