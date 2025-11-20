@@ -43,26 +43,25 @@ function getDefaultConfiguration(): ClientConfig {
 export default function setupClient(customConfig: Partial<ClientConfig> = {}) {
   const defaultConfig = getDefaultConfiguration();
 
-  // Get URL prefix configuration from bootstrap data
-  const applicationRoot = bootstrapData.common.conf.APPLICATION_ROOT;
-  const serverRoot = bootstrapData.common.conf.SERVER_ROOT;
-
-  // Use configuration with URL prefix support
+  // Always use /insights prefix for all API calls
+  // This ensures no 302 redirects are needed
   const config = {
     ...defaultConfig,
+    baseUrl: '/insights',  // HARDCODED: Always use /insights prefix, no overrides
     ...customConfig,
   };
 
-  // Set baseUrl based on APPLICATION_ROOT (URL prefix for the app)
-  // APPLICATION_ROOT is the path prefix where the entire app is mounted
-  if (applicationRoot && applicationRoot !== '/') {
-    config.baseUrl = applicationRoot;
-  }
-
-  // SERVER_ROOT is typically used for different purposes (e.g., external API base)
-  // Only override if explicitly different from APPLICATION_ROOT and no APPLICATION_ROOT is set
-  if (!config.baseUrl && serverRoot && serverRoot !== '/') {
-    config.baseUrl = serverRoot;
+  // Log what baseUrl we're using
+  console.log('🔧 SupersetClient configuration:');
+  console.log('  baseUrl:', config.baseUrl);
+  console.log('  Full config:', config);
+  
+  // Warn if baseUrl doesn't include /insights
+  if (config.baseUrl && !config.baseUrl.includes('/insights')) {
+    console.warn('⚠️  WARNING: baseUrl does not include /insights prefix:', config.baseUrl);
+    console.warn('   All API calls may fail or require redirects!');
+  } else if (config.baseUrl && config.baseUrl.includes('/insights')) {
+    console.log('✅ baseUrl correctly includes /insights prefix');
   }
 
   // Configure SupersetClient synchronously first
@@ -71,10 +70,13 @@ export default function setupClient(customConfig: Partial<ClientConfig> = {}) {
   // Initialize synchronously to ensure it's ready before other code runs
   try {
     SupersetClient.init();
-    
+
     // Log successful configuration for debugging
     logging.debug('SupersetClient initialized with baseUrl:', config.baseUrl);
+    console.log('✅ SupersetClient initialized successfully');
+    console.log('📊 API call logging enabled - check console for API requests');
   } catch (error) {
     logging.warn('Error initializing SupersetClient', error);
+    console.error('❌ Failed to initialize SupersetClient:', error);
   }
 }

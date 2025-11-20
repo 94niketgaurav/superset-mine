@@ -34,7 +34,14 @@ flask_app = create_app()
 # Need to import late, as the celery_app will have been setup by "create_app()"
 # ruff: noqa: E402, F401
 # pylint: disable=wrong-import-position, unused-import
-from . import cache, scheduler
+from . import cache, scheduler, async_queries  # async_queries required for async chart/dashboard queries
+
+# Explicitly import async query tasks to ensure they're registered
+# This ensures load_chart_data_into_cache and load_explore_json_into_cache are available
+from .async_queries import (  # noqa: F401
+    load_chart_data_into_cache,
+    load_explore_json_into_cache,
+)
 
 # Export the celery app globally for Celery (as run on the cmd line) to find
 app = celery_app

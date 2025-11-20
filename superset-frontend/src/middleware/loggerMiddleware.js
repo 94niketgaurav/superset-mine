@@ -44,6 +44,12 @@ const sendBeacon = events => {
     endpoint += `&slice_id=${source_id}`;
   }
 
+  // CRITICAL: Prepend /insights prefix for sendBeacon (which doesn't go through SupersetClient)
+  // SupersetClient.post() will automatically add the prefix via getUrl()
+  const beaconUrl = endpoint.startsWith('/insights') 
+    ? endpoint 
+    : `/insights${endpoint}`;
+
   if (navigator.sendBeacon) {
     const formData = new FormData();
     formData.append('events', safeStringify(events));
@@ -51,7 +57,9 @@ const sendBeacon = events => {
       // if we have a guest token, we need to send it for auth via the form
       formData.append('guest_token', SupersetClient.getGuestToken());
     }
-    navigator.sendBeacon(endpoint, formData);
+    // Use full URL for sendBeacon - construct it from current location
+    const fullUrl = `${window.location.origin}${beaconUrl}`;
+    navigator.sendBeacon(fullUrl, formData);
   } else {
     SupersetClient.post({
       endpoint,

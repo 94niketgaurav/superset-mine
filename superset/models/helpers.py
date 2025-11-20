@@ -1023,8 +1023,11 @@ class ExploreMixin:  # pylint: disable=too-many-public-methods
         except Exception as ex:  # pylint: disable=broad-except
             df = pd.DataFrame()
             status = QueryStatus.FAILED
-            logger.warning(
-                "Query %s on schema %s failed", sql, self.schema, exc_info=True
+            # Log query failure at INFO level (no full traceback to reduce noise)
+            # Full traceback is available in Celery's task error logging if needed
+            error_msg = utils.error_msg_from_exception(ex)
+            logger.info(
+                "Query on schema %s failed: %s", self.schema, error_msg[:200]
             )
             db_engine_spec = self.db_engine_spec
             errors = [

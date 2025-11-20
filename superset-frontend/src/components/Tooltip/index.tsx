@@ -18,9 +18,25 @@
  */
 import { supersetTheme } from '@superset-ui/core';
 import { Tooltip as AntdTooltip } from 'antd-v5';
-import { TooltipProps, TooltipPlacement } from 'antd-v5/lib/tooltip';
+import type { ComponentProps } from 'react';
 
-export { TooltipProps, TooltipPlacement };
+// Define TooltipPlacement type based on antd-v5's Tooltip placement options
+export type TooltipPlacement =
+  | 'top'
+  | 'left'
+  | 'right'
+  | 'bottom'
+  | 'topLeft'
+  | 'topRight'
+  | 'bottomLeft'
+  | 'bottomRight'
+  | 'leftTop'
+  | 'leftBottom'
+  | 'rightTop'
+  | 'rightBottom';
+
+// Export TooltipProps from antd Tooltip component using React.ComponentProps
+export type TooltipProps = ComponentProps<typeof AntdTooltip>;
 
 export const Tooltip = ({ overlayStyle, ...props }: TooltipProps) => (
   <>

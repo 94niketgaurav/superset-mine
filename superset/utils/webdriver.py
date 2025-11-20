@@ -246,6 +246,22 @@ class WebDriverPlaywright(WebDriverProxy):
 
 class WebDriverSelenium(WebDriverProxy):
     def create(self) -> WebDriver:
+        # Suppress Selenium/WebDriver errors - they're expected if Firefox/geckodriver is not available
+        # These errors don't affect async queries functionality - thumbnails are optional
+        try:
+            return self._create_webdriver()
+        except Exception as ex:
+            # Log at DEBUG level to reduce noise in Celery logs
+            logger.debug(
+                "Failed to create WebDriver "
+                "(Firefox/geckodriver not available): %s",
+                ex,
+                exc_info=False,
+            )
+            # Re-raise as a more specific exception that can be caught by thumbnail tasks
+            raise RuntimeError(f"WebDriver not available: {ex}") from ex
+
+    def _create_webdriver(self) -> WebDriver:
         pixel_density = current_app.config["WEBDRIVER_WINDOW"].get("pixel_density", 1)
         if self._driver_type == "firefox":
             driver_class: type[WebDriver] = firefox.webdriver.WebDriver
@@ -308,6 +324,8 @@ class WebDriverSelenium(WebDriverProxy):
         return driver_class(**kwargs)
 
     def auth(self, user: User) -> WebDriver:
+        # create() will raise RuntimeError if WebDriver is not available
+        # This is caught by thumbnail tasks to suppress Selenium errors
         driver = self.create()
         return machine_auth_provider_factory.instance.authenticate_webdriver(
             driver, user

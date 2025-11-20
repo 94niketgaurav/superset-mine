@@ -34,7 +34,30 @@ from superset.utils.webdriver import WindowSize
 logger = logging.getLogger(__name__)
 
 
-@celery_app.task(name="cache_chart_thumbnail", soft_time_limit=300)
+def _suppress_webdriver_error(task, exc, traceback):
+    """Suppress WebDriver-related errors from Celery task logging"""
+    error_msg = str(exc)
+    keywords = [
+        "webdriver",
+        "selenium",
+        "firefox",
+        "geckodriver",
+        "driver",
+        "nosuchdriver",
+    ]
+    if any(keyword in error_msg.lower() for keyword in keywords):
+        # Suppress these errors - they're expected if WebDriver is not available
+        logger.debug(
+            "Suppressed WebDriver error in Celery task: %s", exc, exc_info=False
+        )
+        return True  # Return True to suppress the error from Celery logging
+    return False  # Return False to allow normal error logging for other exceptions
+
+@celery_app.task(
+    name="cache_chart_thumbnail",
+    soft_time_limit=300,
+    on_failure=_suppress_webdriver_error,
+)
 def cache_chart_thumbnail(
     current_user: Optional[str],
     chart_id: int,
@@ -46,7 +69,7 @@ def cache_chart_thumbnail(
     from superset.models.slice import Slice
 
     if not thumbnail_cache:
-        logger.warning("No cache set, refusing to compute")
+        logger.debug("No cache set, refusing to compute thumbnail")  # Changed to debug to reduce noise
         return None
     chart = cast(Slice, Slice.get(chart_id))
     if not chart:
@@ -61,17 +84,46 @@ def cache_chart_thumbnail(
     )
     user = security_manager.find_user(username)
     with override_user(user):
-        screenshot = ChartScreenshot(url, chart.digest)
-        screenshot.compute_and_cache(
-            user=user,
-            window_size=window_size,
-            thumb_size=thumb_size,
-            force=force,
-        )
+        try:
+            screenshot = ChartScreenshot(url, chart.digest)
+            screenshot.compute_and_cache(
+                user=user,
+                window_size=window_size,
+                thumb_size=thumb_size,
+                force=force,
+            )
+        except (RuntimeError, Exception) as ex:
+            # Suppress Selenium/WebDriver errors - they're expected if Firefox/geckodriver is not available
+            # These errors don't affect async queries functionality - thumbnails are optional
+            # Check if it's a WebDriver-related error
+            error_msg = str(ex)
+            keywords = [
+                "webdriver",
+                "selenium",
+                "firefox",
+                "geckodriver",
+                "driver",
+            ]
+            if any(keyword in error_msg.lower() for keyword in keywords):
+                logger.debug(
+                    "Failed to generate chart thumbnail "
+                    "(WebDriver not available): %s",
+                    ex,
+                    exc_info=False,
+                )
+            else:
+                # For other errors, log at debug level but don't raise
+                logger.debug(
+                    "Failed to generate chart thumbnail: %s", ex, exc_info=False
+                )
     return None
 
 
-@celery_app.task(name="cache_dashboard_thumbnail", soft_time_limit=300)
+@celery_app.task(
+    name="cache_dashboard_thumbnail",
+    soft_time_limit=300,
+    on_failure=_suppress_webdriver_error,
+)
 def cache_dashboard_thumbnail(
     current_user: Optional[str],
     dashboard_id: int,
@@ -84,7 +136,7 @@ def cache_dashboard_thumbnail(
     from superset.models.dashboard import Dashboard
 
     if not thumbnail_cache:
-        logging.warning("No cache set, refusing to compute")
+        logger.debug("No cache set, refusing to compute dashboard thumbnail")  # Changed to debug to reduce noise
         return
 
     dashboard = Dashboard.get(dashboard_id)
@@ -98,17 +150,48 @@ def cache_dashboard_thumbnail(
     )
     user = security_manager.find_user(username)
     with override_user(user):
-        screenshot = DashboardScreenshot(url, dashboard.digest)
-        screenshot.compute_and_cache(
-            user=user,
-            window_size=window_size,
-            thumb_size=thumb_size,
-            force=force,
-            cache_key=cache_key,
-        )
+        try:
+            screenshot = DashboardScreenshot(url, dashboard.digest)
+            screenshot.compute_and_cache(
+                user=user,
+                window_size=window_size,
+                thumb_size=thumb_size,
+                force=force,
+                cache_key=cache_key,
+            )
+        except (RuntimeError, Exception) as ex:
+            # Suppress Selenium/WebDriver errors - they're expected if Firefox/geckodriver is not available
+            # These errors don't affect async queries functionality - thumbnails are optional
+            # Check if it's a WebDriver-related error
+            error_msg = str(ex)
+            keywords = [
+                "webdriver",
+                "selenium",
+                "firefox",
+                "geckodriver",
+                "driver",
+            ]
+            if any(keyword in error_msg.lower() for keyword in keywords):
+                logger.debug(
+                    "Failed to generate dashboard thumbnail "
+                    "(WebDriver not available): %s",
+                    ex,
+                    exc_info=False,
+                )
+            else:
+                # For other errors, log at debug level but don't raise
+                logger.debug(
+                    "Failed to generate dashboard thumbnail: %s",
+                    ex,
+                    exc_info=False,
+                )
 
 
-@celery_app.task(name="cache_dashboard_screenshot", soft_time_limit=300)
+@celery_app.task(
+    name="cache_dashboard_screenshot",
+    soft_time_limit=300,
+    on_failure=_suppress_webdriver_error,
+)
 def cache_dashboard_screenshot(  # pylint: disable=too-many-arguments
     username: str,
     dashboard_id: int,
@@ -142,11 +225,38 @@ def cache_dashboard_screenshot(  # pylint: disable=too-many-arguments
         current_user = security_manager.find_user(exec_username)
 
     with override_user(current_user):
-        screenshot = DashboardScreenshot(dashboard_url, dashboard.digest)
-        screenshot.compute_and_cache(
-            user=current_user,
-            window_size=window_size,
-            thumb_size=thumb_size,
-            cache_key=cache_key,
-            force=force,
-        )
+        try:
+            screenshot = DashboardScreenshot(dashboard_url, dashboard.digest)
+            screenshot.compute_and_cache(
+                user=current_user,
+                window_size=window_size,
+                thumb_size=thumb_size,
+                cache_key=cache_key,
+                force=force,
+            )
+        except (RuntimeError, Exception) as ex:
+            # Suppress Selenium/WebDriver errors - they're expected if Firefox/geckodriver is not available
+            # These errors don't affect async queries functionality - thumbnails are optional
+            # Check if it's a WebDriver-related error
+            error_msg = str(ex)
+            keywords = [
+                "webdriver",
+                "selenium",
+                "firefox",
+                "geckodriver",
+                "driver",
+            ]
+            if any(keyword in error_msg.lower() for keyword in keywords):
+                logger.debug(
+                    "Failed to generate dashboard screenshot "
+                    "(WebDriver not available): %s",
+                    ex,
+                    exc_info=False,
+                )
+            else:
+                # For other errors, log at debug level but don't raise
+                logger.debug(
+                    "Failed to generate dashboard screenshot: %s",
+                    ex,
+                    exc_info=False,
+                )

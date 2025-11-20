@@ -1,0 +1,207 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+######################################################################
+# Flask-Only Dockerfile for Superset Web Server
+# This image includes:
+# - Superset Flask application (with /insights URL prefix)
+# - Gunicorn web server
+# - NO Celery workers
+# - NO WebSocket server
+#
+# Use this for the Flask pod in a split architecture deployment
+######################################################################
+ARG PY_VER=3.11.13-slim-bookworm
+ARG NODE_VER=20-bookworm-slim
+ARG BUILDPLATFORM=${BUILDPLATFORM:-amd64}
+
+######################################################################
+# Frontend build stage
+######################################################################
+FROM --platform=${BUILDPLATFORM} node:${NODE_VER} AS superset-node
+
+# Build argument for Node.js memory limit (default: 16384MB = 16GB)
+ARG NODE_OPTIONS="--max_old_space_size=16384"
+
+# Install system dependencies required for node-gyp
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    python3 \
+    zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app/superset-frontend
+
+# Create necessary folders to avoid errors in subsequent steps
+RUN mkdir -p /app/superset/static/assets \
+             /app/superset/translations
+
+# Copy package files for dependency installation
+COPY superset-frontend/package.json superset-frontend/package-lock.json ./
+
+# Install dependencies with proper Node.js memory settings
+ENV NODE_OPTIONS=${NODE_OPTIONS}
+ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=false
+ENV PUPPETEER_SKIP_DOWNLOAD=false
+
+# Install dependencies with memory-efficient flags
+# Add retry logic for network failures
+RUN echo "📦 Installing frontend dependencies..." && \
+    # Configure npm for better network reliability
+    npm config set fetch-retries 5 && \
+    npm config set fetch-retry-mintimeout 20000 && \
+    npm config set fetch-retry-maxtimeout 120000 && \
+    npm config set fetch-timeout 300000 && \
+    # Retry npm ci up to 3 times on network failures
+    MAX_RETRIES=3 && \
+    RETRY_COUNT=0 && \
+    while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do \
+        echo "   Attempt $((RETRY_COUNT + 1))/$MAX_RETRIES..." && \
+        if npm ci --legacy-peer-deps --no-audit --prefer-offline 2>&1; then \
+            echo "✅ Frontend dependencies installed successfully" && \
+            break; \
+        else \
+            RETRY_COUNT=$((RETRY_COUNT + 1)); \
+            if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then \
+                echo "⚠️  Network error, retrying in 10 seconds... (attempt $RETRY_COUNT/$MAX_RETRIES)" && \
+                sleep 10; \
+            else \
+                echo "❌ ERROR: Failed to install dependencies after $MAX_RETRIES attempts" && \
+                echo "   This is usually a network connectivity issue" && \
+                echo "   Check your internet connection or Docker network settings" && \
+                exit 1; \
+            fi; \
+        fi; \
+    done
+
+# Copy frontend source
+COPY superset-frontend/ ./
+
+# Build frontend with insights URL prefix
+ENV ASSET_BASE_URL="/insights"
+ENV NODE_ENV=production
+RUN export ASSET_BASE_URL="/insights" && npm run build
+
+# Copy translation files if needed
+COPY superset/translations /app/superset/translations
+
+######################################################################
+# Python application stage
+######################################################################
+FROM python:${PY_VER} AS superset
+
+# Set environment variables
+ENV SUPERSET_HOME=/app \
+    SUPERSET_PORT=8088 \
+    PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    FLASK_APP=superset.app:create_app() \
+    SUPERSET_ENV=production
+
+# Create superset user
+RUN groupadd -r superset && \
+    useradd -r -g superset superset && \
+    mkdir -p ${SUPERSET_HOME} && \
+    chown -R superset:superset ${SUPERSET_HOME}
+
+WORKDIR ${SUPERSET_HOME}
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    gcc \
+    g++ \
+    libpq-dev \
+    libffi-dev \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install uv for faster package installation
+RUN pip install --no-cache-dir uv
+
+# Copy requirements and install Python dependencies
+COPY requirements/ requirements/
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install --system -r requirements/base.txt
+
+# Copy application files
+COPY superset/ superset/
+COPY custom_superset_config.py ./
+COPY wsgi_with_prefix.py ./
+
+# Copy Flask-only init script
+COPY init-and-run-flask-only.sh ./
+RUN chmod +x init-and-run-flask-only.sh && \
+    # Verify the script exists and is executable
+    test -f init-and-run-flask-only.sh && \
+    test -x init-and-run-flask-only.sh && \
+    echo "✅ init-and-run-flask-only.sh copied successfully" && \
+    echo "📋 Script details:" && \
+    ls -lh init-and-run-flask-only.sh && \
+    # Verify it contains expected content
+    echo "🔍 Verifying script content..." && \
+    grep -q "Flask Application\|Gunicorn" init-and-run-flask-only.sh && \
+    echo "✅ Script verification passed - Flask-only script"
+
+# Install Superset
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install .
+
+# Install Playwright and optionally setup headless browsers
+ARG INCLUDE_CHROMIUM="true"
+ARG INCLUDE_FIREFOX="false"
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    if [ "$INCLUDE_CHROMIUM" = "true" ] || [ "$INCLUDE_FIREFOX" = "true" ]; then \
+        uv pip install playwright && \
+        playwright install-deps && \
+        if [ "$INCLUDE_CHROMIUM" = "true" ]; then playwright install chromium; fi && \
+        if [ "$INCLUDE_FIREFOX" = "true" ]; then playwright install firefox; fi; \
+    else \
+        echo "Skipping browser installation"; \
+    fi
+
+# Copy built frontend assets from the frontend stage
+COPY --from=superset-node /app/superset/static/assets superset/static/assets
+
+# Copy built frontend translations from the frontend stage
+COPY --from=superset-node /app/superset/translations superset/translations
+
+WORKDIR /app
+
+# Fix Flask-AppBuilder static files symlink to point to correct subdirectory
+RUN mkdir -p superset/static && \
+    ln -sf /app/.venv/lib/python3.11/site-packages/flask_appbuilder/static/appbuilder superset/static/appbuilder
+
+# Compile Python bytecode for better performance
+RUN python -m compileall /app/superset
+
+# Set ownership
+RUN chown -R superset:superset /app
+
+# Health check - check Flask app health endpoint
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -f "http://localhost:${SUPERSET_PORT}/insights/health" || exit 1
+
+# Switch to superset user
+USER superset
+
+# Expose Flask port only
+EXPOSE ${SUPERSET_PORT}
+
+# Default command - starts Flask application only
+CMD ["/app/init-and-run-flask-only.sh"]
+

@@ -14,55 +14,67 @@ try:
 except ImportError:
     from werkzeug.middleware.shared_data import SharedDataMiddleware
 
-def simple_app(environ, start_response):
-    """Simple app for root path - redirects ALL Superset requests to /insights"""
-    path = environ.get('PATH_INFO', '')
-    method = environ.get('REQUEST_METHOD', 'GET')
-    
-    # List of paths that should be redirected to /insights
-    # IMPORTANT: Include /static/ for assets!
-    superset_paths = [
-        '/static/', '/api/', '/users/', '/roles/', '/logmodelview/', 
-        '/rowlevelsecurity/', '/superset/', '/dashboard/', '/explore/', 
-        '/login', '/logout', '/sqllab/', '/tableschemamodelview/', 
-        '/datasourcemodelview/', '/databaseview/', '/chartmodelview/',
-        '/dashboardmodelview/', '/savedqueryview/', '/csstemplatemodelview/',
-        '/datasource/', '/embedded/', '/health', '/healthcheck', '/ping',
-        '/lang/', '/menu/', '/favstar/', '/welcome/', '/profile/',
-        '/appbuilder/'  # Flask-AppBuilder static assets
-    ]
-    
-    # Check if this path should be redirected
-    should_redirect = any(path.startswith(sp) for sp in superset_paths)
-    
-    if should_redirect:
-        new_location = '/insights' + path
-        query_string = environ.get('QUERY_STRING', '')
-        if query_string:
-            new_location += '?' + query_string
+def create_simple_app(flask_app):
+    """Create a simple app that redirects requests to /insights"""
+    def simple_app(environ, start_response):
+        path = environ.get('PATH_INFO', '')
+        method = environ.get('REQUEST_METHOD', 'GET')
         
-        # Log the redirect for debugging Cloudflare issues
-        print(f'📍 Redirecting: {path} → {new_location}')
+        # DEBUG: Log ALL requests to see if they're reaching WSGI
+        print(f'🌐 simple_app received: {method} {path}')
         
-        # For POST/PUT/PATCH requests, use 307 to preserve method
-        if method in ['POST', 'PUT', 'PATCH', 'DELETE']:
-            status = 307
-        else:
-            status = 302
+        # Note: Static files starting with /static/ are handled by SharedDataMiddleware
+        # at the application level (wrapping the entire application).
+        # Requests to /static/... will be served directly without redirect.
         
+        # List of paths that should be redirected to /insights
+        superset_paths = [
+            '/api/', '/users/', '/roles/', '/logmodelview/', 
+            '/rowlevelsecurity/', '/superset/', '/dashboard/', '/explore/', 
+            '/login', '/logout', '/sqllab/', '/tableschemamodelview/', 
+            '/datasourcemodelview/', '/databaseview/', '/chartmodelview/',
+            '/dashboardmodelview/', '/savedqueryview/', '/csstemplatemodelview/',
+            '/datasource/', '/embedded/', '/health', '/healthcheck', '/ping',
+            '/lang/', '/menu/', '/favstar/', '/welcome/', '/profile/',
+            '/appbuilder/'  # Flask-AppBuilder static assets
+        ]
+        
+        # Check if this path should be redirected
+        should_redirect = any(path.startswith(sp) for sp in superset_paths)
+        
+        if should_redirect:
+            new_location = '/insights' + path
+            query_string = environ.get('QUERY_STRING', '')
+            if query_string:
+                new_location += '?' + query_string
+            
+            # Log the redirect for debugging Cloudflare issues
+            print(f'📍 REDIRECTING: {path} → {new_location}')
+            
+            # For POST/PUT/PATCH requests, use 307 to preserve method
+            if method in ['POST', 'PUT', 'PATCH', 'DELETE']:
+                status = 307
+            else:
+                status = 302
+            
+            response = Response(
+                status=status,
+                headers=[('Location', new_location)]
+            )
+            return response(environ, start_response)
+        
+        # Log requests that DON'T match
+        print(f'⚠️  No redirect rule for: {path}')
+        
+        # Root path shows Superset info
         response = Response(
-            status=status,
-            headers=[('Location', new_location)]
+            'Superset is running at <a href="/insights/">/insights/</a>', 
+            status=200, 
+            content_type='text/html'
         )
         return response(environ, start_response)
     
-    # Root path shows Superset info
-    response = Response(
-        'Superset is running at <a href="/insights/">/insights/</a>', 
-        status=200, 
-        content_type='text/html'
-    )
-    return response(environ, start_response)
+    return simple_app
 
 # Create Superset application with explicit config module (following test_app.py pattern)
 app = create_app(superset_config_module=superset_config_module)
@@ -78,29 +90,42 @@ try:
 except ImportError as e:
     print(f"❌ Could not import {superset_config_module}: {e}")
 
-# Static URL path is configured in config file - don't override here
-
-# Configure Flask to work properly behind reverse proxy
-# CRITICAL: Also handle X-Forwarded-Prefix for Cloudflare/proxy that strips /insights
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
-# APPLICATION_ROOT is already set in custom_superset_config.py
-# No need to override here as it would conflict
-
-# Configure static assets to be served efficiently
-# Since we're using DispatcherMiddleware, static files should be served directly
-static_files = {}
+static_folder_path = None
 if hasattr(app, 'static_folder') and app.static_folder:
-    static_files['/static'] = app.static_folder
+    static_folder_path = app.static_folder
+elif os.path.exists('superset/static'):
+    static_folder_path = os.path.abspath('superset/static')
 
-# Add additional static file paths for webpack assets
-import os
-if os.path.exists('superset/static'):
-    static_files['/static'] = os.path.abspath('superset/static')
 
-# Wrap app with static file middleware for better performance
-if static_files:
-    app = SharedDataMiddleware(app, static_files, cache=True, cache_timeout=3600)
+if static_folder_path:
+    # First wrap with SharedDataMiddleware
+    app = SharedDataMiddleware(app, {'/static': static_folder_path}, cache=True, cache_timeout=3600)
+    
+    # Then wrap with double static fix (this runs after SharedDataMiddleware, fixing PATH_INFO)
+    original_app = app
+    def fix_double_static_in_app(environ, start_response):
+        """Fix /static/insights/static/... and /static/static/... in PATH_INFO before serving"""
+        path = environ.get('PATH_INFO', '')
+        
+        # Fix /static/insights/static/... → /insights/static/...
+        # This happens when templates generate /insights/static/... but something adds /static/ at the beginning
+        if path.startswith('/static/insights/static/'):
+            new_path = path.replace('/static/insights/static/', '/insights/static/')
+            environ['PATH_INFO'] = new_path
+            print(f"🔧 Fixed /static/insights/static/ in PATH_INFO: {path} → {new_path}")
+        
+        # Fix double /static/static/ in path
+        if '/static/static/' in path:
+            new_path = path.replace('/static/static/', '/static/')
+            environ['PATH_INFO'] = new_path
+            print(f"🔧 Fixed double static in PATH_INFO: {path} → {new_path}")
+        
+        # Pass through to SharedDataMiddleware
+        return original_app(environ, start_response)
+    
+    app = fix_double_static_in_app
 
 # Custom WSGI middleware that ENSURES /insights prefix is ALWAYS preserved
 class InsightsRedirectMiddleware:
@@ -108,6 +133,8 @@ class InsightsRedirectMiddleware:
         self.app = app
     
     def __call__(self, environ, start_response):
+        path = environ.get('PATH_INFO', '')
+        
         def custom_start_response(status, response_headers, exc_info=None):
             # Fix ALL redirect headers to ALWAYS include /insights prefix
             new_headers = []
@@ -139,25 +166,17 @@ class InsightsRedirectMiddleware:
                         # Fix double prefix
                         header_value = header_value.replace('/insights/insights/', '/insights/')
                     
-                    # Log ALL redirects for debugging Cloudflare issue
-                    if original_value != header_value:
-                        print(f'🔧 FIXED redirect: {original_value} → {header_value}')
-                    else:
-                        print(f'✅ Redirect OK: {header_value}')
+                    # Redirects are fixed silently (no logging to reduce noise)
                     
                 new_headers.append((header_name, header_value))
             return start_response(status, new_headers, exc_info)
         
-        # CRITICAL: Force SCRIPT_NAME to /insights so Flask knows the prefix
-        # This is the key fix for Cloudflare routing issues
+        # CRITICAL: Set SCRIPT_NAME to /insights so Flask knows the prefix
+        # This makes url_for() and all Flask URL generation include /insights
         environ['SCRIPT_NAME'] = '/insights'
-        environ['PATH_INFO'] = environ.get('PATH_INFO', '/')
         
-        # If PATH_INFO starts with /insights, strip it (DispatcherMiddleware already handled it)
-        if environ['PATH_INFO'].startswith('/insights'):
-            environ['PATH_INFO'] = environ['PATH_INFO'][9:]  # Remove '/insights'
-            if not environ['PATH_INFO']:
-                environ['PATH_INFO'] = '/'
+        # PATH_INFO is already correct (DispatcherMiddleware stripped /insights)
+        # DON'T modify PATH_INFO here - just leave it as-is
         
         # Ensure HTTP_HOST is set for proper URL generation
         if not environ.get('HTTP_HOST'):
@@ -171,8 +190,56 @@ app = InsightsRedirectMiddleware(app)
 
 # Simple root app without redirect middleware to avoid 307 redirects
 
+# Create simple_app that redirects requests to /insights
+simple_app = create_simple_app(app)
+
 # Wrap with URL prefix middleware  
+# This routes /insights/* requests to the Flask app, and other requests to simple_app
 application = DispatcherMiddleware(simple_app, {'/insights': app})
+
+if static_folder_path:
+    # First wrap with SharedDataMiddleware
+    application = SharedDataMiddleware(
+        application, 
+        {'/static': static_folder_path},
+        cache=True, 
+        cache_timeout=3600
+    )
+    
+    # Then wrap with double static fix (this runs before SharedDataMiddleware, fixing PATH_INFO)
+    original_application = application
+    def fix_double_static_at_root(environ, start_response):
+        """Fix /static/insights/static/... and /static/static/... patterns at root level"""
+        path = environ.get('PATH_INFO', '')
+        original_path = path
+        
+        # Fix /static/insights/static/... → /insights/static/...
+        # This happens when templates generate /insights/static/... but something adds /static/ at the beginning
+        if path.startswith('/static/insights/static/'):
+            new_path = path.replace('/static/insights/static/', '/insights/static/')
+            environ['PATH_INFO'] = new_path
+            print(f"🔧 Fixed /static/insights/static/ at root: {path} → {new_path}")
+            # Redirect to the correct path so DispatcherMiddleware can route it properly
+            query_string = environ.get('QUERY_STRING', '')
+            new_location = new_path
+            if query_string:
+                new_location += '?' + query_string
+            response = Response(
+                status=301,  # Permanent redirect
+                headers=[('Location', new_location)]
+            )
+            return response(environ, start_response)
+        
+        # Fix double /static/static/ in path (e.g., /insights/static/static/appbuilder/...)
+        if '/static/static/' in path:
+            new_path = path.replace('/static/static/', '/static/')
+            environ['PATH_INFO'] = new_path
+            print(f"🔧 Fixed double static at root: {path} → {new_path}")
+        
+        # Pass through to SharedDataMiddleware
+        return original_application(environ, start_response)
+    
+    application = fix_double_static_at_root
 
 if __name__ == '__main__':
     from werkzeug.serving import run_simple

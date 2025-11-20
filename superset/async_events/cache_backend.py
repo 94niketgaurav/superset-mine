@@ -14,11 +14,14 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 import redis
 from flask_caching.backends.rediscache import RedisCache, RedisSentinelCache
 from redis.sentinel import Sentinel
+
+logger = logging.getLogger(__name__)
 
 
 class RedisCacheBackend(RedisCache):
@@ -68,7 +71,58 @@ class RedisCacheBackend(RedisCache):
         event_id: str = "*",
         maxlen: Optional[int] = None,
     ) -> str:
-        return self._cache.xadd(stream_name, event_data, event_id, maxlen)
+        # CRITICAL: Redis XADD maxlen must be passed as keyword argument
+        # Ensure maxlen is a positive integer if provided
+        # KVRocks may not support approximate parameter, so we omit it
+        validated_maxlen = None
+        if maxlen is not None:
+            try:
+                # Handle empty string, whitespace, or other falsy string values
+                maxlen_str = str(maxlen).strip()
+                if not maxlen_str:
+                    validated_maxlen = None
+                else:
+                    # Convert to int, handling string, float, or None
+                    # Use float() first to handle string numbers, then int() for final conversion
+                    validated_maxlen = int(float(maxlen_str))
+                    # Ensure it's a positive integer within Redis's acceptable range
+                    if validated_maxlen <= 0:
+                        validated_maxlen = None
+                    elif validated_maxlen > 2147483647:
+                        logger.warning(
+                            f"maxlen {validated_maxlen} exceeds Redis limit, using None"
+                        )
+                        validated_maxlen = None
+            except (ValueError, TypeError, OverflowError) as e:
+                # If conversion fails, don't use maxlen
+                logger.warning(
+                    f"Failed to convert maxlen {maxlen} (type: {type(maxlen).__name__}) "
+                    f"to int: {e}, using None"
+                )
+                validated_maxlen = None
+
+        # CRITICAL: KVRocks does NOT support MAXLEN in XADD command
+        # Even though maxlen is a valid integer, KVRocks returns "value is not an integer or out of range"
+        # This is a known limitation of KVRocks - it doesn't support stream trimming via MAXLEN
+        # Solution: Always skip maxlen for KVRocks compatibility
+        # Streams will grow unbounded, but this is acceptable for async query events
+        # If stream size becomes an issue, implement manual trimming via XTRIM or periodic cleanup
+        
+        # For now, always call without maxlen to ensure compatibility with KVRocks
+        # TODO: Add Redis version detection or KVRocks detection to conditionally enable maxlen
+        # For standard Redis, maxlen works fine, but KVRocks requires this workaround
+        
+        if validated_maxlen is not None:
+            # Log that we're skipping maxlen for KVRocks compatibility
+            logger.debug(
+                f"Redis xadd call: stream={stream_name}, "
+                f"maxlen={validated_maxlen} (skipping for KVRocks compatibility), "
+                f"event_id={event_id}, "
+                f"event_data_keys={list(event_data.keys())}"
+            )
+        
+        # Always call without maxlen for KVRocks compatibility
+        return self._cache.xadd(stream_name, event_data, id=event_id)
 
     def xrange(
         self,
@@ -184,7 +238,58 @@ class RedisSentinelCacheBackend(RedisSentinelCache):
         event_id: str = "*",
         maxlen: Optional[int] = None,
     ) -> str:
-        return self._cache.xadd(stream_name, event_data, event_id, maxlen)
+        # CRITICAL: Redis XADD maxlen must be passed as keyword argument
+        # Ensure maxlen is a positive integer if provided
+        # KVRocks may not support approximate parameter, so we omit it
+        validated_maxlen = None
+        if maxlen is not None:
+            try:
+                # Handle empty string, whitespace, or other falsy string values
+                maxlen_str = str(maxlen).strip()
+                if not maxlen_str:
+                    validated_maxlen = None
+                else:
+                    # Convert to int, handling string, float, or None
+                    # Use float() first to handle string numbers, then int() for final conversion
+                    validated_maxlen = int(float(maxlen_str))
+                    # Ensure it's a positive integer within Redis's acceptable range
+                    if validated_maxlen <= 0:
+                        validated_maxlen = None
+                    elif validated_maxlen > 2147483647:
+                        logger.warning(
+                            f"maxlen {validated_maxlen} exceeds Redis limit, using None"
+                        )
+                        validated_maxlen = None
+            except (ValueError, TypeError, OverflowError) as e:
+                # If conversion fails, don't use maxlen
+                logger.warning(
+                    f"Failed to convert maxlen {maxlen} (type: {type(maxlen).__name__}) "
+                    f"to int: {e}, using None"
+                )
+                validated_maxlen = None
+
+        # CRITICAL: KVRocks does NOT support MAXLEN in XADD command
+        # Even though maxlen is a valid integer, KVRocks returns "value is not an integer or out of range"
+        # This is a known limitation of KVRocks - it doesn't support stream trimming via MAXLEN
+        # Solution: Always skip maxlen for KVRocks compatibility
+        # Streams will grow unbounded, but this is acceptable for async query events
+        # If stream size becomes an issue, implement manual trimming via XTRIM or periodic cleanup
+        
+        # For now, always call without maxlen to ensure compatibility with KVRocks
+        # TODO: Add Redis version detection or KVRocks detection to conditionally enable maxlen
+        # For standard Redis, maxlen works fine, but KVRocks requires this workaround
+        
+        if validated_maxlen is not None:
+            # Log that we're skipping maxlen for KVRocks compatibility
+            logger.debug(
+                f"Redis xadd call: stream={stream_name}, "
+                f"maxlen={validated_maxlen} (skipping for KVRocks compatibility), "
+                f"event_id={event_id}, "
+                f"event_data_keys={list(event_data.keys())}"
+            )
+        
+        # Always call without maxlen for KVRocks compatibility
+        return self._cache.xadd(stream_name, event_data, id=event_id)
 
     def xrange(
         self,

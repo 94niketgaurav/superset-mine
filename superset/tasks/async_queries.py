@@ -41,9 +41,19 @@ if TYPE_CHECKING:
     from superset.common.query_context import QueryContext
 
 logger = logging.getLogger(__name__)
-query_timeout = current_app.config[
-    "SQLLAB_ASYNC_TIME_LIMIT_SEC"
-]  # TODO: new config key
+
+
+def get_query_timeout() -> int:
+    """
+    Get query timeout from config.
+    This function is used instead of module-level access to avoid
+    'Working outside of application context' errors when the module is imported.
+    """
+    try:
+        return current_app.config.get("SQLLAB_ASYNC_TIME_LIMIT_SEC", 600)
+    except RuntimeError:
+        # Fallback if no app context (shouldn't happen in tasks, but safe)
+        return 600  # Default 10 minutes
 
 
 def set_form_data(form_data: dict[str, Any]) -> None:
@@ -79,7 +89,7 @@ def _load_user_from_job_metadata(job_metadata: dict[str, Any]) -> User:
     return user
 
 
-@celery_app.task(name="load_chart_data_into_cache", soft_time_limit=query_timeout)
+@celery_app.task(name="load_chart_data_into_cache")
 def load_chart_data_into_cache(
     job_metadata: dict[str, Any],
     form_data: dict[str, Any],
@@ -87,39 +97,130 @@ def load_chart_data_into_cache(
     # pylint: disable=import-outside-toplevel
     from superset.commands.chart.data.get_data_command import ChartDataCommand
 
-    with override_user(_load_user_from_job_metadata(job_metadata), force=False):
+    job_id = job_metadata.get("job_id", "unknown")
+    logger.info(f"🚀 Starting async chart data task for job_id: {job_id}")
+
+    # CRITICAL: Update job status to RUNNING immediately when task starts
+    # This ensures frontend knows the task is actually executing
+    try:
+        async_query_manager.update_job(
+            job_metadata,
+            async_query_manager.STATUS_RUNNING,
+        )
+        logger.info(f"✅ Updated job status to RUNNING for job_id: {job_id}")
+    except Exception as status_ex:
+        logger.warning(
+            f"⚠️  Failed to update job status to RUNNING for job_id: {job_id}, error: {status_ex}"
+        )
+        # Continue anyway - task will still run
+
+    # Get query timeout within task (has app context)
+    query_timeout = get_query_timeout()
+    logger.debug(f"Query timeout: {query_timeout}s for job_id: {job_id}")
+
+    try:
+        with override_user(_load_user_from_job_metadata(job_metadata), force=False):
+            try:
+                logger.debug(f"Setting form_data for job_id: {job_id}")
+                set_form_data(form_data)
+                
+                logger.debug(f"Creating query context for job_id: {job_id}")
+                query_context = _create_query_context_from_form(form_data)
+                
+                logger.debug(f"Running ChartDataCommand for job_id: {job_id}")
+                command = ChartDataCommand(query_context)
+                result = command.run(cache=True)
+                
+                cache_key = result["cache_key"]
+                result_url = f"/api/v1/chart/data/{cache_key}"
+                logger.info(
+                    f"✅ Chart data query completed successfully for job_id: {job_id}, "
+                    f"cache_key: {cache_key}, result_url: {result_url}"
+                )
+                
+                logger.debug(f"Updating job status to DONE for job_id: {job_id}")
+                async_query_manager.update_job(
+                    job_metadata,
+                    async_query_manager.STATUS_DONE,
+                    result_url=result_url,
+                )
+                logger.info(f"✅ Successfully updated job status to DONE for job_id: {job_id}")
+            except SoftTimeLimitExceeded as ex:
+                logger.error(
+                    f"⏱️  Timeout occurred while loading chart data for job_id: {job_id}, error: {ex}"
+                )
+                # Update job status to error on timeout
+                async_query_manager.update_job(
+                    job_metadata,
+                    async_query_manager.STATUS_ERROR,
+                    errors=[{"message": f"Query timeout after {query_timeout}s"}],
+                )
+                raise
+            except Exception as ex:
+                # TODO: QueryContext should support SIP-40 style errors
+                error = str(ex.message if hasattr(ex, "message") else ex)
+                errors = [{"message": error}]
+                # Log error once at INFO level with error message (no full traceback to reduce noise)
+                # Full traceback is available in Celery's task error logging if needed
+                logger.info(
+                    f"❌ Query failed for job_id: {job_id}, error: {error[:200]}"
+                )
+                logger.debug(f"Updating job status to ERROR for job_id: {job_id}")
+                async_query_manager.update_job(
+                    job_metadata, async_query_manager.STATUS_ERROR, errors=errors
+                )
+                logger.debug(f"✅ Successfully updated job status to ERROR for job_id: {job_id}")
+                raise
+    except Exception as outer_ex:
+        # Catch any errors outside the user context (e.g., user loading failures)
+        error = str(outer_ex.message if hasattr(outer_ex, "message") else outer_ex)
+        # Log critical error at INFO level (no full traceback to reduce noise)
+        # Full traceback is available in Celery's task error logging if needed
+        logger.info(
+            f"❌ Critical error in load_chart_data_into_cache for job_id: {job_id}, "
+            f"error: {error[:200]}"
+        )
+        # Try to update job status even if user context failed
         try:
-            set_form_data(form_data)
-            query_context = _create_query_context_from_form(form_data)
-            command = ChartDataCommand(query_context)
-            result = command.run(cache=True)
-            cache_key = result["cache_key"]
-            result_url = f"/api/v1/chart/data/{cache_key}"
             async_query_manager.update_job(
                 job_metadata,
-                async_query_manager.STATUS_DONE,
-                result_url=result_url,
+                async_query_manager.STATUS_ERROR,
+                errors=[{"message": f"Critical error: {error}"}],
             )
-        except SoftTimeLimitExceeded as ex:
-            logger.warning("A timeout occurred while loading chart data, error: %s", ex)
-            raise
-        except Exception as ex:
-            # TODO: QueryContext should support SIP-40 style errors
-            error = str(ex.message if hasattr(ex, "message") else ex)
-            errors = [{"message": error}]
-            async_query_manager.update_job(
-                job_metadata, async_query_manager.STATUS_ERROR, errors=errors
+        except Exception as update_ex:
+            logger.warning(
+                f"⚠️  Failed to update job status for job_id: {job_id}, "
+                f"update error: {update_ex}"
             )
-            raise
+        raise
 
 
-@celery_app.task(name="load_explore_json_into_cache", soft_time_limit=query_timeout)
+@celery_app.task(name="load_explore_json_into_cache")
 def load_explore_json_into_cache(  # pylint: disable=too-many-locals
     job_metadata: dict[str, Any],
     form_data: dict[str, Any],
     response_type: str | None = None,
     force: bool = False,
 ) -> None:
+    job_id = job_metadata.get("job_id", "unknown")
+    logger.info(f"🚀 Starting async explore_json task for job_id: {job_id}")
+
+    # CRITICAL: Update job status to RUNNING immediately when task starts
+    # This ensures frontend knows the task is actually executing
+    try:
+        async_query_manager.update_job(
+            job_metadata,
+            async_query_manager.STATUS_RUNNING,
+        )
+        logger.info(f"✅ Updated job status to RUNNING for job_id: {job_id}")
+    except Exception as status_ex:
+        logger.warning(
+            f"⚠️  Failed to update job status to RUNNING for job_id: {job_id}, error: {status_ex}"
+        )
+        # Continue anyway - task will still run
+
+    # Get query timeout within task (has app context)
+    query_timeout = get_query_timeout()
     cache_key_prefix = "ejr-"  # ejr: explore_json request
 
     with override_user(_load_user_from_job_metadata(job_metadata), force=False):
@@ -165,8 +266,9 @@ def load_explore_json_into_cache(  # pylint: disable=too-many-locals
                 result_url=result_url,
             )
         except SoftTimeLimitExceeded as ex:
-            logger.warning(
-                "A timeout occurred while loading explore json, error: %s", ex
+            logger.info(
+                f"⏱️  Timeout occurred while loading explore json for job_id: {job_id}, "
+                f"error: {ex}"
             )
             raise
         except Exception as ex:
@@ -176,6 +278,12 @@ def load_explore_json_into_cache(  # pylint: disable=too-many-locals
                 error = ex.message if hasattr(ex, "message") else str(ex)
                 errors = [error]  # type: ignore
 
+            # Log error once at INFO level (no full traceback to reduce noise)
+            # Full traceback is available in Celery's task error logging if needed
+            error_msg = str(errors[0]) if errors else str(ex)
+            logger.info(
+                f"❌ Query failed for job_id: {job_id}, error: {error_msg[:200]}"
+            )
             async_query_manager.update_job(
                 job_metadata, async_query_manager.STATUS_ERROR, errors=errors
             )

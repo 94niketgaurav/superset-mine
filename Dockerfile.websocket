@@ -1,0 +1,88 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+######################################################################
+# WebSocket Server Dockerfile (Lightweight - Node.js only)
+######################################################################
+# This is a lightweight image containing only Node.js and superset-websocket
+# No Python backend needed - saves ~1-2GB compared to full Superset image
+# Estimated size: ~200-300MB (vs ~2-3GB for full Superset image)
+
+ARG NODE_VER=20-bookworm-slim
+ARG BUILDPLATFORM=${BUILDPLATFORM:-amd64}
+
+######################################################################
+# Build stage - Compile TypeScript
+######################################################################
+FROM --platform=${BUILDPLATFORM} node:${NODE_VER} AS build
+
+WORKDIR /app/superset-websocket
+
+# Copy package files
+COPY superset-websocket/package.json superset-websocket/package-lock.json ./
+
+# Install dependencies (including dev dependencies for build)
+RUN npm ci --no-audit
+
+# Copy source code
+COPY superset-websocket/ ./
+
+# Build TypeScript
+RUN npm run build
+
+######################################################################
+# Production stage - Minimal Node.js runtime
+######################################################################
+FROM node:${NODE_VER} AS production
+
+ENV NODE_ENV=production \
+    PORT=8080 \
+    LOG_LEVEL=info
+
+WORKDIR /app/superset-websocket
+
+# Create non-root user
+RUN useradd --user-group --create-home --shell /bin/bash websocket \
+    && chown -R websocket:websocket /app
+
+# Copy built files from build stage
+COPY --from=build --chown=websocket:websocket /app/superset-websocket/dist ./dist
+COPY --from=build --chown=websocket:websocket /app/superset-websocket/package*.json ./
+
+# Copy JWT secret extension script
+COPY --chown=websocket:websocket superset-websocket/extend-jwt-secret.sh ./
+RUN chmod +x extend-jwt-secret.sh
+
+# Install only production dependencies
+RUN npm ci --omit=dev --no-audit && \
+    npm cache clean --force
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD node -e "require('http').get('http://localhost:8080/health', (r) => {process.exit(r.statusCode === 200 ? 0 : 1)})"
+
+# Switch to non-root user
+USER websocket
+
+# Expose WebSocket port
+EXPOSE 8080
+
+# Use extend-jwt-secret.sh as entrypoint to ensure JWT secret is extended
+# This script extends the secret to 32 bytes and then runs npm start
+ENTRYPOINT ["./extend-jwt-secret.sh"]
+CMD ["npm", "start"]
+

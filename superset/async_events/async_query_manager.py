@@ -137,10 +137,51 @@ class AsyncQueryManager:
             )
 
         self._stream_prefix = config["GLOBAL_ASYNC_QUERIES_REDIS_STREAM_PREFIX"]
-        self._stream_limit = config["GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT"]
-        self._stream_limit_firehose = config[
-            "GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT_FIREHOSE"
-        ]
+        # Ensure stream limits are integers (convert from string if needed, handle None)
+        # CRITICAL: Must be valid positive integers for Redis XADD maxlen
+        stream_limit = config.get("GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT", 1000)
+        try:
+            if stream_limit is None:
+                self._stream_limit = 1000
+            else:
+                # Handle empty string, whitespace, or other falsy string values
+                stream_limit_str = str(stream_limit).strip()
+                if not stream_limit_str:
+                    self._stream_limit = 1000
+                else:
+                    self._stream_limit = int(float(stream_limit_str))
+                    if self._stream_limit <= 0:
+                        self._stream_limit = 1000
+        except (ValueError, TypeError, OverflowError) as e:
+            logger.warning(
+                f"Invalid GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT value: "
+                f"{stream_limit} (type: {type(stream_limit).__name__}), "
+                f"error: {e}, using default 1000"
+            )
+            self._stream_limit = 1000
+
+        stream_limit_firehose = config.get(
+            "GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT_FIREHOSE", 10000
+        )
+        try:
+            if stream_limit_firehose is None:
+                self._stream_limit_firehose = 10000
+            else:
+                # Handle empty string, whitespace, or other falsy string values
+                stream_limit_firehose_str = str(stream_limit_firehose).strip()
+                if not stream_limit_firehose_str:
+                    self._stream_limit_firehose = 10000
+                else:
+                    self._stream_limit_firehose = int(float(stream_limit_firehose_str))
+                    if self._stream_limit_firehose <= 0:
+                        self._stream_limit_firehose = 10000
+        except (ValueError, TypeError, OverflowError) as e:
+            logger.warning(
+                f"Invalid GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT_FIREHOSE value: "
+                f"{stream_limit_firehose} (type: {type(stream_limit_firehose).__name__}), "
+                f"error: {e}, using default 10000"
+            )
+            self._stream_limit_firehose = 10000
         self._jwt_cookie_name = config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_NAME"]
         self._jwt_cookie_secure = config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_SECURE"]
         self._jwt_cookie_samesite = config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_SAMESITE"]
@@ -176,13 +217,20 @@ class AsyncQueryManager:
                 session["async_channel_id"] = async_channel_id
                 session["async_user_id"] = user_id
 
-                sub = str(user_id) if user_id else None
+                # Build JWT payload - only include 'sub' if user_id is not None
+                # JWT library requires 'sub' to be a string, not None
+                payload = {"channel": async_channel_id}
+                if user_id is not None:
+                    payload["sub"] = str(user_id)
+                
                 token = jwt.encode(
-                    {"channel": async_channel_id, "sub": sub},
+                    payload,
                     self._jwt_secret,
                     algorithm="HS256",
                 )
 
+                # Set cookie with path="/" to make it accessible to WebSocket connections
+                # This ensures the cookie is available for WebSocket upgrade requests
                 response.set_cookie(
                     self._jwt_cookie_name,
                     value=token,
@@ -190,7 +238,9 @@ class AsyncQueryManager:
                     secure=self._jwt_cookie_secure,
                     domain=self._jwt_cookie_domain,
                     samesite=self._jwt_cookie_samesite,
+                    path="/",  # CRITICAL: Set path to "/" so cookie is available for WebSocket
                 )
+                # Debug log removed to reduce noise in production logs
 
             return response
 
@@ -200,7 +250,15 @@ class AsyncQueryManager:
             raise AsyncQueryTokenException("Token not preset")
 
         try:
-            return jwt.decode(token, self._jwt_secret, algorithms=["HS256"])["channel"]
+            # Decode JWT - disable 'sub' validation since it's optional (only present when user_id is set)
+            # This prevents InvalidSubjectError when 'sub' is None or missing
+            decoded = jwt.decode(
+                token,
+                self._jwt_secret,
+                algorithms=["HS256"],
+                options={"verify_sub": False},  # Disable sub validation since it's optional
+            )
+            return decoded["channel"]
         except Exception as ex:
             logger.warning("Parse jwt failed", exc_info=True)
             raise AsyncQueryTokenException("Failed to parse token") from ex
@@ -248,12 +306,55 @@ class AsyncQueryManager:
         # this way we can keep the cache key consistent between sync and async command
         # so that it can be looked up consistently
         job_metadata = self.init_job(channel_id, user_id)
-        self._load_chart_data_into_cache_job.delay(
-            {**job_metadata, "guest_token": guest_user.guest_token}
-            if (guest_user := security_manager.get_current_guest_user_if_guest())
-            else job_metadata,
-            form_data,
+        job_id = job_metadata.get("job_id", "unknown")
+        
+        logger.info(
+            f"📤 Submitting async chart data job: job_id={job_id}, "
+            f"channel_id={channel_id}, user_id={user_id}"
         )
+        
+        try:
+            # Prepare job metadata (with guest token if applicable)
+            final_job_metadata = (
+                {**job_metadata, "guest_token": guest_user.guest_token}
+                if (guest_user := security_manager.get_current_guest_user_if_guest())
+                else job_metadata
+            )
+            
+            logger.debug(
+                f"Calling Celery task 'load_chart_data_into_cache' for job_id: {job_id}"
+            )
+            
+            # Submit the task to Celery
+            task_result = self._load_chart_data_into_cache_job.delay(
+                final_job_metadata,
+                form_data,
+            )
+            
+            logger.info(
+                f"✅ Successfully submitted async chart data job: job_id={job_id}, "
+                f"task_id={task_result.id}"
+            )
+        except Exception as ex:
+            logger.error(
+                f"❌ Failed to submit async chart data job: job_id={job_id}, error: {ex}",
+                exc_info=True
+            )
+            # Update job status to error if submission fails
+            try:
+                self.update_job(
+                    job_metadata,
+                    self.STATUS_ERROR,
+                    errors=[{"message": f"Failed to submit task: {str(ex)}"}],
+                )
+            except Exception as update_ex:
+                logger.error(
+                    f"❌ Failed to update job status after submission failure: job_id={job_id}, "
+                    f"error: {update_ex}",
+                    exc_info=True
+                )
+            raise
+        
         return job_metadata
 
     def read_events(
@@ -264,7 +365,18 @@ class AsyncQueryManager:
 
         stream_name = f"{self._stream_prefix}{channel}"
         start_id = increment_id(last_id) if last_id else "-"
+        
+        logger.debug(
+            f"Reading events from stream: {stream_name}, "
+            f"start_id: {start_id}, last_id: {last_id}"
+        )
+        
         results = self._cache.xrange(stream_name, start_id, "+", self.MAX_EVENT_COUNT)
+        
+        logger.debug(
+            f"Read {len(results)} raw event(s) from stream: {stream_name}"
+        )
+        
         # Decode bytes to strings, decode_responses is not supported at RedisCache and RedisSentinelCache  # noqa: E501
         if isinstance(self._cache, (RedisSentinelCacheBackend, RedisCacheBackend)):
             decoded_results = [
@@ -277,10 +389,19 @@ class AsyncQueryManager:
                 )
                 for event_id, event_data in results
             ]
-            return (
+            parsed_events = (
                 [] if not decoded_results else list(map(parse_event, decoded_results))
             )
-        return [] if not results else list(map(parse_event, results))
+            logger.debug(
+                f"Parsed {len(parsed_events)} event(s) from stream: {stream_name}. "
+                f"Event statuses: {[e.get('status') if e else None for e in parsed_events]}"
+            )
+            return parsed_events
+        parsed_events = [] if not results else list(map(parse_event, results))
+        logger.debug(
+            f"Parsed {len(parsed_events)} event(s) from stream: {stream_name}"
+        )
+        return parsed_events
 
     def update_job(
         self, job_metadata: dict[str, Any], status: str, **kwargs: Any
@@ -303,5 +424,76 @@ class AsyncQueryManager:
         logger.debug("********** logging event data to stream %s", scoped_stream_name)
         logger.debug(event_data)
 
-        self._cache.xadd(scoped_stream_name, event_data, "*", self._stream_limit)
-        self._cache.xadd(full_stream_name, event_data, "*", self._stream_limit_firehose)
+        # Ensure stream limits are integers (safety check with robust conversion)
+        # CRITICAL: Must be valid positive integers for Redis XADD maxlen
+        # Double-check even though they should already be validated in init_app
+        try:
+            if self._stream_limit is None:
+                stream_limit = 1000
+            else:
+                stream_limit_str = str(self._stream_limit).strip()
+                if not stream_limit_str:
+                    stream_limit = 1000
+                else:
+                    stream_limit = int(float(stream_limit_str))
+                    if stream_limit <= 0:
+                        stream_limit = 1000
+        except (ValueError, TypeError, OverflowError) as e:
+            logger.warning(
+                f"Invalid _stream_limit value: {self._stream_limit} "
+                f"(type: {type(self._stream_limit).__name__}), error: {e}, using default 1000"
+            )
+            stream_limit = 1000
+
+        try:
+            if self._stream_limit_firehose is None:
+                stream_limit_firehose = 10000
+            else:
+                stream_limit_firehose_str = str(self._stream_limit_firehose).strip()
+                if not stream_limit_firehose_str:
+                    stream_limit_firehose = 10000
+                else:
+                    stream_limit_firehose = int(float(stream_limit_firehose_str))
+                    if stream_limit_firehose <= 0:
+                        stream_limit_firehose = 10000
+        except (ValueError, TypeError, OverflowError) as e:
+            logger.warning(
+                f"Invalid _stream_limit_firehose value: {self._stream_limit_firehose} "
+                f"(type: {type(self._stream_limit_firehose).__name__}), error: {e}, using default 10000"
+            )
+            stream_limit_firehose = 10000
+
+        # CRITICAL: Events MUST be published for frontend to receive updates
+        # KVRocks doesn't support MAXLEN, so cache_backend.xadd always calls without maxlen
+        # This ensures compatibility with KVRocks
+        try:
+            # cache_backend.xadd will skip maxlen for KVRocks compatibility
+            event_id = self._cache.xadd(scoped_stream_name, event_data, "*", maxlen=stream_limit)
+            logger.info(
+                f"✅ Published event to scoped stream: {scoped_stream_name}, "
+                f"status: {status}, job_id: {job_metadata.get('job_id', 'unknown')}, "
+                f"event_id: {event_id}"
+            )
+        except Exception as e:
+            # CRITICAL: If publishing fails, log error and re-raise
+            # This ensures we know events aren't being published
+            logger.error(
+                f"❌ CRITICAL: Failed to publish event to scoped stream {scoped_stream_name}: {e}. "
+                f"Status: {status}, Job ID: {job_metadata.get('job_id', 'unknown')}. "
+                f"Frontend will not receive update! Event data: {str(event_data)[:200]}"
+            )
+            raise  # Re-raise to ensure we know events aren't being published
+
+        try:
+            # cache_backend.xadd will skip maxlen for KVRocks compatibility
+            event_id_firehose = self._cache.xadd(full_stream_name, event_data, "*", maxlen=stream_limit_firehose)
+            logger.debug(
+                f"✅ Published event to firehose stream: {full_stream_name}, "
+                f"status: {status}, event_id: {event_id_firehose}"
+            )
+        except Exception as e:
+            # Log error but don't raise - scoped stream is more important, firehose is for catch-up
+            logger.warning(
+                f"⚠️  Failed to publish event to firehose stream {full_stream_name}: {e}. "
+                f"Scoped stream published successfully, so frontend should still receive update."
+            )

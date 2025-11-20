@@ -1,0 +1,452 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# ============================================================================
+# Celery Worker Deployment (with WebSocket sidecar)
+# ============================================================================
+# This deployment runs both Celery Worker and WebSocket server in the same pod
+# as separate containers (sidecar pattern).
+#
+# NOTE: While this works, separate deployments are recommended for:
+#   - Independent scaling
+#   - Better resource management
+#   - Easier debugging
+#   - Different update cycles
+#
+# If you prefer separate deployments, see:
+#   - k8s-celery-worker-deployment-separate.yaml (recommended)
+#   - k8s-websocket-deployment.yaml (recommended)
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: insights-worker
+  namespace: insights
+  labels:
+    app: superset-worker
+    component: celery-worker
+spec:
+  replicas: 2  # Scale workers independently based on load
+  revisionHistoryLimit: 10
+  progressDeadlineSeconds: 600
+  selector:
+    matchLabels:
+      app: superset-worker
+      component: celery-worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 25%
+      maxSurge: 25%
+  template:
+    metadata:
+      labels:
+        app: superset-worker
+        component: celery-worker
+        version: v1
+    spec:
+      automountServiceAccountToken: false
+      
+      # Init container to extend JWT secret for WebSocket
+      initContainers:
+        - name: extend-jwt-secret
+          image: python:3.11-slim
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "🔐 Extending JWT secret to 32 bytes for WebSocket..."
+              
+              # Get original secret from environment
+              ORIGINAL_SECRET="${ASYNC_QUERY_JWT_SECRET:-${SECRET_KEY}}"
+              
+              if [ -z "$ORIGINAL_SECRET" ]; then
+                  echo "ERROR: ASYNC_QUERY_JWT_SECRET or SECRET_KEY must be set"
+                  exit 1
+              fi
+              
+              # Extend secret to 32 bytes using Python (same logic as Flask app)
+              EXTENDED_SECRET=$(python3 -c "
+              secret = '${ORIGINAL_SECRET}'
+              if len(secret) < 32:
+                  multiplier = (32 // len(secret)) + 1
+                  secret = (secret * multiplier)[:32]
+              print(secret)
+              ")
+              
+              # Write extended secret to shared volume
+              echo "$EXTENDED_SECRET" > /shared/jwt_secret_extended
+              echo "✅ Extended JWT secret from ${#ORIGINAL_SECRET} to ${#EXTENDED_SECRET} bytes"
+          envFrom:
+            - secretRef:
+                name: superset-secrets
+          volumeMounts:
+            - name: shared-secret
+              mountPath: /shared
+          resources:
+            limits:
+              cpu: "100m"
+              memory: 128Mi
+            requests:
+              cpu: "50m"
+              memory: 64Mi
+      
+      containers:
+        # Container 1: Celery Worker
+        - name: celery-worker
+          image: registry.314ecorp.tech/superset-insights:prefix-path-fixed-url-test
+          imagePullPolicy: Always
+          command:
+            - "celery"
+            - "--app=superset.tasks.celery_app:app"
+            - "worker"
+            - "--pool=prefork"
+            - "-O"
+            - "fair"
+            - "-c"
+            - "4"
+            - "--loglevel=INFO"
+          env:
+            # Database configuration
+            - name: DATABASE_DB
+              value: insights
+            - name: DATABASE_HOST
+              value: db-cluster-ha.postgresql.svc.cluster.local
+            - name: DATABASE_USER
+              value: insights
+            - name: DATABASE_PORT
+              value: "5432"
+            - name: DATABASE_DIALECT
+              value: postgresql
+            - name: DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: DATABASE_PASSWORD
+            
+            # Redis configuration
+            - name: REDIS_HOST
+              value: cache.insights.svc.cluster.local
+            - name: REDIS_PORT
+              value: "6379"
+            
+            # Secrets
+            - name: SUPERSET_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: SUPERSET_SECRET_KEY
+            - name: PRODUCTION_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: PRODUCTION_SECRET_KEY
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: SECRET_KEY
+            
+            # Configuration
+            - name: SUPERSET_CONFIG
+              value: "custom_superset_config"
+            - name: PYTHONPATH
+              value: /app/pythonpath
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: SUPERSET_ENV
+              value: production
+            - name: FLASK_DEBUG
+              value: "false"
+            - name: SUPERSET_LOG_LEVEL
+              value: info
+          resources:
+            limits:
+              cpu: "2"
+              memory: 2Gi
+            requests:
+              cpu: "500m"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: false
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+        
+        # Container 2: WebSocket Server (sidecar)
+        - name: websocket-server
+          image: node:20-slim  # Or your custom superset-websocket image
+          imagePullPolicy: Always
+          workingDir: /app/superset-websocket
+          
+          # Entrypoint script that uses extended secret
+          command:
+            - /bin/sh
+            - -c
+            - |
+              # Read extended secret from init container
+              EXTENDED_SECRET=$(cat /shared/jwt_secret_extended)
+              export JWT_SECRET="$EXTENDED_SECRET"
+              
+              # Update config.json if it exists
+              if [ -f "config.json" ]; then
+                  python3 <<EOF
+              import json
+              import os
+              
+              with open('config.json', 'r') as f:
+                  config = json.load(f)
+              
+              config['jwtSecret'] = os.environ['JWT_SECRET']
+              
+              with open('config.json', 'w') as f:
+                  json.dump(config, f, indent=2)
+              
+              print("✅ Updated config.json with extended JWT secret")
+              EOF
+              fi
+              
+              # Start WebSocket server
+              echo "🔌 Starting WebSocket server with extended JWT secret..."
+              npm start
+          
+          ports:
+            - containerPort: 8080
+              name: websocket
+              protocol: TCP
+          
+          env:
+            # Use extended secret from init container
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: SECRET_KEY  # Will be overridden by command script
+            - name: REDIS_HOST
+              value: "cache.insights.svc.cluster.local"
+            - name: REDIS_PORT
+              value: "6379"
+            - name: REDIS_STREAM_PREFIX
+              value: "async-events-"
+            - name: JWT_COOKIE_NAME
+              value: "async-token"
+            - name: PORT
+              value: "8080"
+            - name: LOG_LEVEL
+              value: "info"
+            - name: NODE_ENV
+              value: "production"
+          
+          # Health check endpoint
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+            requests:
+              cpu: "200m"
+              memory: 256Mi
+          
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: false
+          
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          
+          volumeMounts:
+            - name: shared-secret
+              mountPath: /shared
+      
+      volumes:
+        - name: shared-secret
+          emptyDir: {}
+      
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 30
+      dnsPolicy: ClusterFirst
+      nodeSelector:
+        app: 314e
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        fsGroup: 0
+      imagePullSecrets:
+        - name: registrycred
+      schedulerName: default-scheduler
+
+---
+# ============================================================================
+# Celery Beat Deployment (Scheduled Tasks)
+# ============================================================================
+# CRITICAL: Only ONE instance should run (singleton)
+# Handles scheduled tasks: reports, alerts, cache warming
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: insights-beat
+  namespace: insights
+  labels:
+    app: superset-beat
+    component: celery-beat
+spec:
+  replicas: 1  # CRITICAL: Only one beat instance should run
+  revisionHistoryLimit: 10
+  progressDeadlineSeconds: 600
+  selector:
+    matchLabels:
+      app: superset-beat
+      component: celery-beat
+  strategy:
+    type: Recreate  # Use Recreate strategy for singleton (no rolling update)
+  template:
+    metadata:
+      labels:
+        app: superset-beat
+        component: celery-beat
+        version: v1
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: celery-beat
+          image: registry.314ecorp.tech/superset-insights:prefix-path-fixed-url-test
+          imagePullPolicy: Always
+          command:
+            - "celery"
+            - "--app=superset.tasks.celery_app:app"
+            - "beat"
+            - "--loglevel=INFO"
+            - "--pidfile=/tmp/celerybeat.pid"
+            - "--schedule=/app/superset_home/celerybeat-schedule"
+          env:
+            # Database configuration
+            - name: DATABASE_DB
+              value: insights
+            - name: DATABASE_HOST
+              value: db-cluster-ha.postgresql.svc.cluster.local
+            - name: DATABASE_USER
+              value: insights
+            - name: DATABASE_PORT
+              value: "5432"
+            - name: DATABASE_DIALECT
+              value: postgresql
+            - name: DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: DATABASE_PASSWORD
+            
+            # Redis configuration
+            - name: REDIS_HOST
+              value: cache.insights.svc.cluster.local
+            - name: REDIS_PORT
+              value: "6379"
+            
+            # Secrets
+            - name: SUPERSET_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: SUPERSET_SECRET_KEY
+            - name: PRODUCTION_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: PRODUCTION_SECRET_KEY
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: superset-secrets
+                  key: SECRET_KEY
+            
+            # Configuration
+            - name: SUPERSET_CONFIG
+              value: "custom_superset_config"
+            - name: PYTHONPATH
+              value: /app/pythonpath
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: SUPERSET_ENV
+              value: production
+            - name: FLASK_DEBUG
+              value: "false"
+            - name: SUPERSET_LOG_LEVEL
+              value: info
+          resources:
+            limits:
+              cpu: "500m"
+              memory: 512Mi
+            requests:
+              cpu: "100m"
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: false
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 30
+      dnsPolicy: ClusterFirst
+      nodeSelector:
+        app: 314e
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        fsGroup: 0
+      imagePullSecrets:
+        - name: registrycred
+      schedulerName: default-scheduler
+
+---
+# Service for WebSocket (exposed from worker pod)
+apiVersion: v1
+kind: Service
+metadata:
+  name: insights-websocket-service
+  namespace: insights
+  labels:
+    app: superset-worker
+spec:
+  selector:
+    app: superset-worker
+    component: celery-worker
+  ports:
+    - name: websocket
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+  type: ClusterIP

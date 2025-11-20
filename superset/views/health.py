@@ -24,6 +24,7 @@ from superset.superset_typing import FlaskResponse
 @app.route("/healthcheck")
 @app.route("/ping")
 def health() -> FlaskResponse:
-    stats_logger: BaseStatsLogger = app.config["STATS_LOGGER"]
-    stats_logger.incr("health")
+    # Stats logging removed to reduce noise in production logs
+    # stats_logger: BaseStatsLogger = app.config["STATS_LOGGER"]
+    # stats_logger.incr("health")
     return "OK"
