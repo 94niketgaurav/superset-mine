@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import PropTypes from 'prop-types';
 import Split from 'react-split';
 import {
@@ -173,9 +173,26 @@ const ExploreChartPanel = ({
     chart.chartStatus !== 'failed' &&
     ensureIsArray(chart.queriesResponse).length > 0;
 
+  // CRITICAL: Use ref to track if query_context has been updated to prevent infinite loops
+  const hasUpdatedQueryContextRef = useRef(false);
+  const prevSliceIdRef = useRef(slice?.slice_id);
+  
   const updateQueryContext = useCallback(
     async function fetchChartData() {
-      if (slice && slice.query_context === null) {
+      // Only update if slice_id changed or we haven't updated yet
+      if (
+        slice &&
+        slice.slice_id !== prevSliceIdRef.current &&
+        slice.query_context === null &&
+        !hasUpdatedQueryContextRef.current
+      ) {
+        console.log(
+          `📊 [Chart Panel] Updating query context for slice:`,
+          {
+            sliceId: slice.slice_id,
+            hasQueryContext: !!slice.query_context,
+          }
+        );
         const queryContext = buildV1ChartDataPayload({
           formData: slice.form_data,
           force,
@@ -193,9 +210,15 @@ const ExploreChartPanel = ({
             query_context_generation: true,
           }),
         });
+        hasUpdatedQueryContextRef.current = true;
+        prevSliceIdRef.current = slice.slice_id;
+      } else if (slice && slice.slice_id !== prevSliceIdRef.current) {
+        // Slice changed, reset the flag
+        hasUpdatedQueryContextRef.current = false;
+        prevSliceIdRef.current = slice.slice_id;
       }
     },
-    [slice],
+    [slice, force],
   );
 
   useEffect(() => {
@@ -211,6 +234,11 @@ const ExploreChartPanel = ({
   }, []);
 
   const refreshCachedQuery = useCallback(() => {
+    // CRITICAL: Guard against undefined chart
+    if (!chart?.id) {
+      console.warn(`⚠️ [Chart Panel] Cannot refresh cached query: chart.id is undefined`);
+      return;
+    }
     actions.setForceQuery(true);
     actions.postChartFormData(
       formData,
@@ -221,7 +249,7 @@ const ExploreChartPanel = ({
       ownState,
     );
     actions.updateQueryFormData(formData, chart.id);
-  }, [actions, chart.id, formData, ownState, timeout]);
+  }, [actions, chart?.id, formData, ownState, timeout]);
 
   const onCollapseChange = useCallback(isOpen => {
     let splitSizes;
@@ -255,14 +283,14 @@ const ExploreChartPanel = ({
             annotationData={chart.annotationData}
             chartAlert={chart.chartAlert}
             chartStackTrace={chart.chartStackTrace}
-            chartId={chart.id}
+            chartId={chart?.id ?? 0}
             chartStatus={chart.chartStatus}
             triggerRender={triggerRender}
             force={force}
             datasource={datasource}
             errorMessage={errorMessage}
             formData={formData}
-            latestQueryFormData={chart.latestQueryFormData}
+            latestQueryFormData={chart?.latestQueryFormData}
             onQuery={onQuery}
             queriesResponse={chart.queriesResponse}
             chartIsStale={chartIsStale}
@@ -280,8 +308,8 @@ const ExploreChartPanel = ({
       chart.chartAlert,
       chart.chartStackTrace,
       chart.chartStatus,
-      chart.id,
-      chart.latestQueryFormData,
+      chart?.id ?? 0,
+      chart?.latestQueryFormData,
       chart.queriesResponse,
       chart.triggerQuery,
       chartIsStale,
@@ -391,7 +419,11 @@ const ExploreChartPanel = ({
 
   const standaloneChartBody = useMemo(() => renderChart(), [renderChart]);
 
-  const [queryFormData, setQueryFormData] = useState(chart.latestQueryFormData);
+  const [queryFormData, setQueryFormData] = useState(chart?.latestQueryFormData || null);
+  // Use ref to track previous latestQueryFormData serialized value to prevent infinite loops
+  const prevLatestQueryFormDataStrRef = useRef(
+    chart?.latestQueryFormData ? JSON.stringify(chart.latestQueryFormData) : null
+  );
 
   useEffect(() => {
     // only update when `latestQueryFormData` changes AND `triggerRender`
@@ -399,11 +431,44 @@ const ExploreChartPanel = ({
     // as this can trigger a query downstream based on incomplete form data.
     // (`latestQueryFormData` is only updated when a a valid request has been
     // triggered).
-    if (!triggerRender) {
-      setQueryFormData(chart.latestQueryFormData);
+    // CRITICAL: Guard against undefined and prevent infinite loops by using deep comparison
+    if (!triggerRender && chart?.latestQueryFormData !== undefined) {
+      // Serialize current value for comparison (handles object reference changes)
+      const currentValueStr = JSON.stringify(chart.latestQueryFormData);
+      
+      // Only update if the serialized value actually changed (deep comparison)
+      if (prevLatestQueryFormDataStrRef.current !== currentValueStr) {
+        console.log(
+          `📊 [Chart Panel] Updating queryFormData:`,
+          {
+            chartId: chart?.id,
+            hasLatestQueryFormData: !!chart?.latestQueryFormData,
+            triggerRender,
+          }
+        );
+        setQueryFormData(chart.latestQueryFormData);
+        prevLatestQueryFormDataStrRef.current = currentValueStr;
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chart.latestQueryFormData]);
+  }, [chart?.latestQueryFormData, triggerRender]);
+  
+  // DEBUG: Log chart status changes
+  useEffect(() => {
+    if (chart?.chartStatus) {
+      console.log(
+        `📊 [Chart Panel] Chart status changed:`,
+        {
+          chartId: chart?.id,
+          status: chart.chartStatus,
+          hasQueriesResponse: !!chart.queriesResponse,
+          queriesResponseLength: chart.queriesResponse?.length || 0,
+          chartAlert: chart.chartAlert,
+          chartStackTrace: chart.chartStackTrace,
+        }
+      );
+    }
+  }, [chart?.chartStatus, chart?.id, chart?.queriesResponse, chart?.chartAlert, chart?.chartStackTrace]);
 
   const elementStyle = useCallback(
     (dimension, elementSize, gutterSize) => ({

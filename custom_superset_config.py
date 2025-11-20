@@ -17,6 +17,30 @@ if not logging.getLogger().handlers:
 def FLASK_APP_MUTATOR(app):
     """Mutator function to add request logging and URL fixing"""
     
+    # DEBUG: Log registered routes after Flask-AppBuilder initialization
+    # This helps diagnose route registration issues in production
+    @app.before_request
+    def log_registered_routes_once():
+        """Log registered routes once on first request (for debugging)"""
+        if not hasattr(app, '_routes_logged'):
+            import logging
+            logger = logging.getLogger(__name__)
+            try:
+                routes = []
+                for rule in app.url_map.iter_rules():
+                    routes.append(f"{rule.rule} -> {rule.endpoint}")
+                logger.info(f"📋 Registered Flask routes ({len(routes)} total):")
+                # Log routes matching /superset or /welcome
+                relevant_routes = [r for r in routes if '/superset' in r or '/welcome' in r or '/explore' in r]
+                if relevant_routes:
+                    for route in relevant_routes[:20]:  # Limit to first 20
+                        logger.info(f"   {route}")
+                else:
+                    logger.warning("⚠️  No routes found matching /superset, /welcome, or /explore")
+                app._routes_logged = True
+            except Exception as e:
+                logger.warning(f"⚠️  Could not log routes: {e}")
+    
     # Rate limiting is disabled (RATELIMIT_ENABLED = False)
     # This prevents NOSCRIPT errors with KVRocks which doesn't support Lua scripts
     # Flask-Limiter will still be initialized but won't enforce any rate limits
@@ -162,6 +186,95 @@ def FLASK_APP_MUTATOR(app):
                 print(f"⚠️  Could not fix HTML content: {e}")
         
         return response
+    
+    # Override DatasetRestApi.get() to allow guest users to access dataset metadata
+    # This is crucial for drill-to-detail functionality in embedded dashboards
+    try:
+        from superset.datasets.api import DatasetRestApi
+        from superset.models.slice import Slice
+        from superset.extensions import db
+        from flask import g, current_app
+        import functools
+        
+        # Store original method
+        original_dataset_get = DatasetRestApi.get
+        
+        @functools.wraps(original_dataset_get)
+        def dataset_get_with_guest_access(self, pk: int, **kwargs):
+            """
+            Override DatasetRestApi.get() to allow guest users to access dataset metadata
+            if the dataset is used in any chart accessible to the guest user.
+            """
+            from superset import security_manager
+            
+            # Check if user is a guest user
+            is_guest = hasattr(g, 'user') and g.user and hasattr(g.user, 'is_guest_user') and g.user.is_guest_user
+            
+            if is_guest:
+                # For guest users, check if dataset is used in accessible charts
+                try:
+                    # Get guest token resources from session or request
+                    guest_token_resources = getattr(g, 'guest_token_resources', [])
+                    
+                    # Find charts that use this dataset and are accessible to guest
+                    accessible_chart_ids = []
+                    for resource in guest_token_resources:
+                        if resource.get('type') == 'chart':
+                            accessible_chart_ids.append(resource.get('id'))
+                        elif resource.get('type') == 'dashboard':
+                            # Get charts from dashboard
+                            dashboard_id = resource.get('id')
+                            # Query charts in dashboard (simplified - in production, use proper DAO)
+                            charts = db.session.query(Slice).join(
+                                Slice.dashboards
+                            ).filter(
+                                Slice.dashboards.any(id=dashboard_id)
+                            ).all()
+                            accessible_chart_ids.extend([str(chart.id) for chart in charts])
+                    
+                    # Check if dataset is used in any accessible chart
+                    dataset_used = db.session.query(Slice).filter(
+                        Slice.datasource_id == pk,
+                        Slice.id.in_([int(cid) for cid in accessible_chart_ids if cid.isdigit()])
+                    ).first()
+                    
+                    if dataset_used:
+                        # Temporarily bypass DatasourceFilter for guest users
+                        # Save original base_filters
+                        original_filters = self.base_filters.copy()
+                        try:
+                            # Remove DatasourceFilter temporarily
+                            self.base_filters = [
+                                f for f in self.base_filters 
+                                if not (isinstance(f, list) and len(f) > 1 and 'DatasourceFilter' in str(f[1]))
+                            ]
+                            # Call original method
+                            return original_dataset_get(self, pk, **kwargs)
+                        finally:
+                            # Restore original filters
+                            self.base_filters = original_filters
+                    else:
+                        # Dataset not accessible to guest user
+                        return self.response_404()
+                except Exception as e:
+                    logging.warning(f"Error checking guest access to dataset {pk}: {e}", exc_info=True)
+                    # Fallback: try original method (might fail with 404, which is acceptable)
+                    return original_dataset_get(self, pk, **kwargs)
+            else:
+                # Regular user - use original method
+                return original_dataset_get(self, pk, **kwargs)
+        
+        # Replace the method while preserving decorators
+        DatasetRestApi.get = dataset_get_with_guest_access
+        # Copy metadata from original method to preserve Flask-AppBuilder decorators
+        dataset_get_with_guest_access.__dict__.update(original_dataset_get.__dict__)
+        if hasattr(original_dataset_get, '__wrapped__'):
+            dataset_get_with_guest_access.__wrapped__ = original_dataset_get.__wrapped__
+        
+        logging.info("✅ Overrode DatasetRestApi.get() to allow guest users to access dataset metadata")
+    except Exception as e:
+        logging.error(f"❌ Failed to override DatasetRestApi.get(): {e}", exc_info=True)
+        # Don't fail app startup if override fails
     
     return app
 
@@ -470,6 +583,11 @@ class CeleryConfig:
         "reports.prune_log": {
             "task": "reports.prune_log",
             "schedule": crontab(minute=0, hour=0),  # Daily at midnight
+        },
+        # Refresh specific dashboards every 12 hours
+        "refresh-dashboard-cache": {
+            "task": "superset.tasks.cache.refresh_dashboard_cache",
+            "schedule": crontab(minute=0, hour="*/12"),  # Every 12 hours (at 00:00 and 12:00)
         },
     }
 

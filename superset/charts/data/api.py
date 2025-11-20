@@ -249,17 +249,69 @@ class ChartDataRestApi(ChartRestApi):
             )
 
         # TODO: support CSV, SQL query and other non-JSON types
+        async_enabled = is_feature_enabled("GLOBAL_ASYNC_QUERIES")
+        datasource_type_name = (
+            type(query_context.datasource).__name__
+            if query_context.datasource
+            else "None"
+        )
+        datasource_id = (
+            getattr(query_context.datasource, "id", None)
+            if query_context.datasource
+            else None
+        )
+        chart_id = (
+            json_body.get("form_data", {}).get("slice_id")
+            or json_body.get("slice_id")
+        )
+
+        logger.info(
+            f"📊 [Chart API] Chart data request received: "
+            f"chart_id={chart_id}, datasource_id={datasource_id}, "
+            f"datasource_type={datasource_type_name}, "
+            f"async_enabled={async_enabled}, "
+            f"result_format={query_context.result_format}, "
+            f"result_type={query_context.result_type}, "
+            f"force={json_body.get('form_data', {}).get('force', False)}"
+        )
+
         if (
-            is_feature_enabled("GLOBAL_ASYNC_QUERIES")
+            async_enabled
             and query_context.result_format == ChartDataResultFormat.JSON
             and query_context.result_type == ChartDataResultType.FULL
         ):
-            return self._run_async(json_body, command)
+            logger.info(
+                f"🚀 [Chart API] Using async query execution "
+                f"for chart_id={chart_id}"
+            )
+            try:
+                return self._run_async(json_body, command)
+            except Exception as e:
+                logger.error(
+                    f"❌ [Chart API] Async query execution failed: "
+                    f"chart_id={chart_id}, datasource_id={datasource_id}, "
+                    f"error={str(e)}",
+                    exc_info=True,
+                )
+                raise
 
-        form_data = json_body.get("form_data")
-        return self._get_data_response(
-            command, form_data=form_data, datasource=query_context.datasource
+        logger.info(
+            f"⚡ [Chart API] Using synchronous query execution "
+            f"for chart_id={chart_id}"
         )
+        form_data = json_body.get("form_data")
+        try:
+            return self._get_data_response(
+                command, form_data=form_data, datasource=query_context.datasource
+            )
+        except Exception as e:
+            logger.error(
+                f"❌ [Chart API] Synchronous query execution failed: "
+                f"chart_id={chart_id}, datasource_id={datasource_id}, "
+                f"error={str(e)}",
+                exc_info=True,
+            )
+            raise
 
     @expose("/data/<cache_key>", methods=("GET",))
     @protect()
@@ -419,12 +471,67 @@ class ChartDataRestApi(ChartRestApi):
         form_data: dict[str, Any] | None = None,
         datasource: BaseDatasource | Query | None = None,
     ) -> Response:
+        # Log datasource info for debugging
+        datasource_info = "unknown"
+        if datasource:
+            if isinstance(datasource, Query):
+                query_status = getattr(datasource, "status", "unknown")
+                datasource_info = (
+                    f"Query(id={datasource.id}, status={query_status})"
+                )
+            else:
+                ds_id = getattr(datasource, "id", "unknown")
+                ds_class = datasource.__class__.__name__
+                datasource_info = f"{ds_class}(id={ds_id})"
+
+        chart_id = form_data.get("slice_id") if form_data else None
         try:
+            logger.info(
+                f"📊 [Chart API] Executing chart data request synchronously: "
+                f"chart_id={chart_id}, force_cached={force_cached}, "
+                f"datasource={datasource_info}"
+            )
+
             result = command.run(force_cached=force_cached)
+
+            # Log success with result details
+            row_count = None
+            is_cached = False
+            if result and "queries" in result:
+                queries = result.get("queries", [])
+                if queries:
+                    first_query = queries[0]
+                    row_count = first_query.get("rowcount", 0)
+                    is_cached = first_query.get("is_cached", False)
+
+            logger.info(
+                f"✅ [Chart API] Chart data request completed successfully: "
+                f"chart_id={chart_id}, datasource={datasource_info}, "
+                f"row_count={row_count}, is_cached={is_cached}"
+            )
         except ChartDataCacheLoadError as exc:
+            logger.warning(
+                f"⚠️ [Chart API] Chart data cache load error: "
+                f"chart_id={chart_id if 'chart_id' in locals() else 'unknown'}, "
+                f"datasource={datasource_info}, error={exc.message}"
+            )
             return self.response_422(message=exc.message)
         except ChartDataQueryFailedError as exc:
+            logger.error(
+                f"❌ [Chart API] Chart data query failed: "
+                f"chart_id={chart_id if 'chart_id' in locals() else 'unknown'}, "
+                f"datasource={datasource_info}, error={exc.message}",
+                exc_info=True,
+            )
             return self.response_400(message=exc.message)
+        except Exception as exc:
+            logger.error(
+                f"❌ [Chart API] Unexpected error in chart data request: "
+                f"chart_id={chart_id if 'chart_id' in locals() else 'unknown'}, "
+                f"datasource={datasource_info}, error={str(exc)}",
+                exc_info=True,
+            )
+            raise
 
         return self._send_chart_response(result, form_data, datasource)
 

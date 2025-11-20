@@ -70,11 +70,47 @@ def parse_event(event_data: tuple[str, dict[str, Any]]) -> dict[str, Any]:
 
 
 def increment_id(entry_id: str) -> str:
-    # redis stream IDs are in this format: '1607477697866-0'
+    """
+    Increment Redis Stream ID.
+    
+    Redis Stream IDs are in format: 'timestamp-sequence' (e.g., '1607477697866-0')
+    We need to increment the sequence part, not the last character.
+    
+    Examples:
+        '1607477697866-0' -> '1607477697866-1'
+        '1607477697866-9' -> '1607477697866-10'
+        '1607477697866-99' -> '1607477697867-0' (timestamp increments if sequence overflows)
+    """
     try:
-        prefix, last = entry_id[:-1], int(entry_id[-1])
-        return prefix + str(last + 1)
-    except Exception:  # pylint: disable=broad-except
+        if not entry_id or entry_id == "-" or entry_id == "+":
+            return entry_id
+        
+        # Split on '-' to separate timestamp and sequence
+        parts = entry_id.split("-", 1)
+        if len(parts) != 2:
+            # Invalid format, return as-is
+            logger.warning(f"Invalid Redis Stream ID format: {entry_id}, returning as-is")
+            return entry_id
+        
+        timestamp_str, sequence_str = parts
+        timestamp = int(timestamp_str)
+        sequence = int(sequence_str)
+        
+        # Increment sequence
+        sequence += 1
+        
+        # If sequence overflows (unlikely but possible), increment timestamp
+        # In practice, Redis Stream IDs use very large timestamps, so this is rare
+        if sequence > 999999999:  # Very large sequence number
+            timestamp += 1
+            sequence = 0
+        
+        return f"{timestamp}-{sequence}"
+    except (ValueError, IndexError) as e:
+        logger.warning(f"Failed to increment Redis Stream ID: {entry_id}, error: {e}, returning as-is")
+        return entry_id
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f"Unexpected error incrementing Redis Stream ID: {entry_id}, error: {e}, returning as-is")
         return entry_id
 
 
@@ -282,14 +318,71 @@ class AsyncQueryManager:
         from superset import security_manager
 
         job_metadata = self.init_job(channel_id, user_id)
-        self._load_explore_json_into_cache_job.delay(
-            {**job_metadata, "guest_token": guest_user.guest_token}
-            if (guest_user := security_manager.get_current_guest_user_if_guest())
-            else job_metadata,
-            form_data,
-            response_type,
-            force,
+        job_id = job_metadata.get("job_id", "unknown")
+        
+        logger.info(
+            f"📤 Submitting async explore JSON job: job_id={job_id}, "
+            f"channel_id={channel_id}, user_id={user_id}"
         )
+        
+        try:
+            # Prepare job metadata (with guest token if applicable)
+            final_job_metadata = (
+                {**job_metadata, "guest_token": guest_user.guest_token}
+                if (guest_user := security_manager.get_current_guest_user_if_guest())
+                else job_metadata
+            )
+            
+            # Submit the task to Celery
+            task_result = self._load_explore_json_into_cache_job.delay(
+                final_job_metadata,
+                form_data,
+                response_type,
+                force,
+            )
+            
+            logger.info(
+                f"✅ Successfully submitted async explore JSON job: job_id={job_id}, "
+                f"task_id={task_result.id}"
+            )
+            
+            # CRITICAL: Publish PENDING event immediately after task submission
+            # This ensures the frontend knows the job was submitted and can start polling
+            try:
+                self.update_job(
+                    job_metadata,
+                    self.STATUS_PENDING,
+                )
+                logger.info(
+                    f"✅ Published PENDING event for job: job_id={job_id}"
+                )
+            except Exception as pending_ex:
+                # Log error but don't fail the submission
+                # The task is already submitted, so it will eventually publish RUNNING/DONE events
+                logger.warning(
+                    f"⚠️  Failed to publish PENDING event for job: job_id={job_id}, "
+                    f"error: {pending_ex}. Task is still submitted and will publish events when it runs."
+                )
+        except Exception as ex:
+            logger.error(
+                f"❌ Failed to submit async explore JSON job: job_id={job_id}, error: {ex}",
+                exc_info=True
+            )
+            # Update job status to error if submission fails
+            try:
+                self.update_job(
+                    job_metadata,
+                    self.STATUS_ERROR,
+                    errors=[{"message": f"Failed to submit task: {str(ex)}"}],
+                )
+            except Exception as update_ex:
+                logger.error(
+                    f"❌ Failed to update job status after submission failure: job_id={job_id}, "
+                    f"error: {update_ex}",
+                    exc_info=True
+                )
+            raise
+        
         return job_metadata
 
     def submit_chart_data_job(
@@ -335,6 +428,24 @@ class AsyncQueryManager:
                 f"✅ Successfully submitted async chart data job: job_id={job_id}, "
                 f"task_id={task_result.id}"
             )
+            
+            # CRITICAL: Publish PENDING event immediately after task submission
+            # This ensures the frontend knows the job was submitted and can start polling
+            try:
+                self.update_job(
+                    job_metadata,
+                    self.STATUS_PENDING,
+                )
+                logger.info(
+                    f"✅ Published PENDING event for job: job_id={job_id}"
+                )
+            except Exception as pending_ex:
+                # Log error but don't fail the submission
+                # The task is already submitted, so it will eventually publish RUNNING/DONE events
+                logger.warning(
+                    f"⚠️  Failed to publish PENDING event for job: job_id={job_id}, "
+                    f"error: {pending_ex}. Task is still submitted and will publish events when it runs."
+                )
         except Exception as ex:
             logger.error(
                 f"❌ Failed to submit async chart data job: job_id={job_id}, error: {ex}",

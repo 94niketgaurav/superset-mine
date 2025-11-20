@@ -211,6 +211,25 @@ export async function getChartDataRequest({
   requestParams = {},
   ownState = {},
 }) {
+  // DEBUG: Log chart data request details
+  const chartId = formData?.slice_id || formData?.chart_id || 'unknown';
+  const datasource = formData?.datasource || 'unknown';
+  const vizType = formData?.viz_type || 'unknown';
+  
+  console.log(
+    `📊 [Chart Query] Starting chart data request:`,
+    {
+      chartId,
+      datasource,
+      vizType,
+      resultFormat,
+      resultType,
+      force,
+      method,
+      hasOwnState: Object.keys(ownState || {}).length > 0,
+    }
+  );
+
   let querySettings = {
     ...requestParams,
   };
@@ -223,27 +242,68 @@ export async function getChartDataRequest({
     };
   }
   const [useLegacyApi, parseMethod] = getQuerySettings(formData);
-  if (useLegacyApi) {
-    return legacyChartDataRequest(
-      formData,
-      resultFormat,
-      resultType,
-      force,
-      method,
-      querySettings,
-      parseMethod,
+  
+  const startTime = Date.now();
+  let requestPromise;
+  
+  try {
+    if (useLegacyApi) {
+      console.log(`📊 [Chart Query] Using legacy API for chart ${chartId}`);
+      requestPromise = legacyChartDataRequest(
+        formData,
+        resultFormat,
+        resultType,
+        force,
+        method,
+        querySettings,
+        parseMethod,
+      );
+    } else {
+      console.log(`📊 [Chart Query] Using v1 API for chart ${chartId}`);
+      requestPromise = v1ChartDataRequest(
+        formData,
+        resultFormat,
+        resultType,
+        force,
+        querySettings,
+        setDataMask,
+        ownState,
+        parseMethod,
+      );
+    }
+    
+    const result = await requestPromise;
+    const duration = Date.now() - startTime;
+    console.log(
+      `✅ [Chart Query] Chart data request succeeded:`,
+      {
+        chartId,
+        datasource,
+        vizType,
+        duration: `${duration}ms`,
+        resultType: typeof result,
+        hasResult: !!result,
+      }
     );
+    return result;
+  } catch (error) {
+    const duration = Date.now() - startTime;
+    console.error(
+      `❌ [Chart Query] Chart data request failed:`,
+      {
+        chartId,
+        datasource,
+        vizType,
+        duration: `${duration}ms`,
+        error: error?.message || String(error),
+        errorName: error?.name,
+        errorStack: error?.stack,
+        status: error?.status,
+        statusText: error?.statusText,
+      }
+    );
+    throw error;
   }
-  return v1ChartDataRequest(
-    formData,
-    resultFormat,
-    resultType,
-    force,
-    querySettings,
-    setDataMask,
-    ownState,
-    parseMethod,
-  );
 }
 
 export function runAnnotationQuery({
@@ -260,8 +320,10 @@ export function runAnnotationQuery({
     const queryTimeout = timeout || common.conf.SUPERSET_WEBSERVER_TIMEOUT;
 
     // make a copy of formData, not modifying original formData
+    // CRITICAL: Guard against undefined chart
+    const chart = charts[sliceKey];
     const fd = {
-      ...(formData || charts[sliceKey].latestQueryFormData),
+      ...(formData || chart?.latestQueryFormData || {}),
     };
 
     if (!annotation.sourceType) {
@@ -464,11 +526,40 @@ export function exploreJSON(
         return dispatch(chartUpdateSucceeded(queriesResponse, key));
       })
       .catch(response => {
+        // DEBUG: Log chart query error details
+        const errorDetails = {
+          chartId: key,
+          datasource: formData?.datasource,
+          vizType: formData?.viz_type,
+          errorName: response?.name,
+          errorMessage: response?.message,
+          status: response?.status,
+          statusText: response?.statusText,
+          isAbortError: response?.name === 'AbortError',
+          isTimeout: response?.statusText === 'timeout',
+        };
+        
+        console.error(
+          `❌ [Chart Query] Chart query failed:`,
+          errorDetails
+        );
+        
         if (isFeatureEnabled(FeatureFlag.GlobalAsyncQueries)) {
+          console.log(`📊 [Chart Query] Using async queries, dispatching chartUpdateFailed`);
           return dispatch(chartUpdateFailed([response], key));
         }
 
         const appendErrorLog = (errorDetails, isCached) => {
+          console.log(
+            `📊 [Chart Query] Logging error event:`,
+            {
+              chartId: key,
+              errorDetails,
+              isCached,
+              datasource: formData.datasource,
+              duration: Logger.getTimestamp() - logStart,
+            }
+          );
           dispatch(
             logEvent(LOG_ACTIONS_LOAD_CHART, {
               slice_id: key,
@@ -483,10 +574,22 @@ export function exploreJSON(
           );
         };
         if (response.name === 'AbortError') {
+          console.warn(`⚠️ [Chart Query] Chart query aborted for chart ${key}`);
           appendErrorLog('abort');
           return dispatch(chartUpdateStopped(key));
         }
         return getClientErrorObject(response).then(parsedResponse => {
+          console.error(
+            `❌ [Chart Query] Parsed error response:`,
+            {
+              chartId: key,
+              parsedError: parsedResponse?.error,
+              parsedMessage: parsedResponse?.message,
+              isCached: parsedResponse?.is_cached,
+              status: parsedResponse?.status,
+              errorType: parsedResponse?.error_type,
+            }
+          );
           if (response.statusText === 'timeout') {
             appendErrorLog('timeout');
           } else {
@@ -568,7 +671,9 @@ export function refreshChart(chartKey, force, dashboardId) {
     const timeout =
       getState().dashboardInfo.common.conf.SUPERSET_WEBSERVER_TIMEOUT;
 
+    // CRITICAL: Guard against undefined chart and latestQueryFormData
     if (
+      !chart ||
       !chart.latestQueryFormData ||
       Object.keys(chart.latestQueryFormData).length === 0
     ) {

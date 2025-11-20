@@ -121,6 +121,7 @@ SqlResults = dict[str, Any]
 
 class Superset(BaseSupersetView):
     """The base views for Superset!"""
+    route_base = "/superset"  # Explicitly set route_base for Flask-AppBuilder route registration
 
     logger = logging.getLogger(__name__)
 

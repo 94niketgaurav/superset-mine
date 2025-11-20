@@ -63,10 +63,18 @@ def create_simple_app(flask_app):
             )
             return response(environ, start_response)
         
+        # Root path should redirect to /insights/
+        if path == '/' or path == '':
+            response = Response(
+                status=302,
+                headers=[('Location', '/insights/')]
+            )
+            return response(environ, start_response)
+        
         # Log requests that DON'T match
         print(f'⚠️  No redirect rule for: {path}')
         
-        # Root path shows Superset info
+        # Root path shows Superset info (for unmatched paths that aren't root)
         response = Response(
             'Superset is running at <a href="/insights/">/insights/</a>', 
             status=200, 
@@ -134,14 +142,27 @@ class InsightsRedirectMiddleware:
     
     def __call__(self, environ, start_response):
         path = environ.get('PATH_INFO', '')
+        script_name = environ.get('SCRIPT_NAME', '')
+        request_method = environ.get('REQUEST_METHOD', 'GET')
+        http_host = environ.get('HTTP_HOST', 'N/A')
+        x_forwarded_host = environ.get('HTTP_X_FORWARDED_HOST', 'N/A')
+        
+        # DEBUG: Log request details for production debugging
+        # Only log for important paths to reduce noise
+        if '/superset/' in path or '/explore/' in path or '/api/' in path or path == '/welcome/' or path.endswith('/welcome/'):
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.info(
+                f"🔍 InsightsRedirectMiddleware: {request_method} {path} "
+                f"(SCRIPT_NAME={script_name}, HTTP_HOST={http_host}, "
+                f"HTTP_X_FORWARDED_HOST={x_forwarded_host})"
+            )
         
         def custom_start_response(status, response_headers, exc_info=None):
             # Fix ALL redirect headers to ALWAYS include /insights prefix
             new_headers = []
             for header_name, header_value in response_headers:
                 if header_name.lower() == 'location':
-                    original_value = header_value
-                    
                     # Handle full URLs (http://... or https://...)
                     if header_value.startswith('http://') or header_value.startswith('https://'):
                         # If it's a full URL without /insights, add it
@@ -166,21 +187,25 @@ class InsightsRedirectMiddleware:
                         # Fix double prefix
                         header_value = header_value.replace('/insights/insights/', '/insights/')
                     
-                    # Redirects are fixed silently (no logging to reduce noise)
-                    
                 new_headers.append((header_name, header_value))
             return start_response(status, new_headers, exc_info)
         
-        # CRITICAL: Set SCRIPT_NAME to /insights so Flask knows the prefix
-        # This makes url_for() and all Flask URL generation include /insights
-        environ['SCRIPT_NAME'] = '/insights'
+        # CRITICAL: Ensure SCRIPT_NAME is set for Flask route matching
+        # DispatcherMiddleware should set this, but we ensure it's set here as fallback
+        # Flask uses SCRIPT_NAME + PATH_INFO to match routes
+        if not environ.get('SCRIPT_NAME'):
+            environ['SCRIPT_NAME'] = '/insights'
         
-        # PATH_INFO is already correct (DispatcherMiddleware stripped /insights)
-        # DON'T modify PATH_INFO here - just leave it as-is
-        
-        # Ensure HTTP_HOST is set for proper URL generation
         if not environ.get('HTTP_HOST'):
             environ['HTTP_HOST'] = environ.get('HTTP_X_FORWARDED_HOST', 'localhost:8088')
+        
+        # DEBUG: Log route matching attempt for production debugging
+        if '/superset/' in path or path.endswith('/welcome/'):
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.debug(
+                f"🔍 Attempting route match: PATH_INFO={path}, SCRIPT_NAME={environ.get('SCRIPT_NAME')}"
+            )
         
         return self.app(environ, custom_start_response)
 
@@ -195,51 +220,56 @@ simple_app = create_simple_app(app)
 
 # Wrap with URL prefix middleware  
 # This routes /insights/* requests to the Flask app, and other requests to simple_app
+# DispatcherMiddleware automatically sets SCRIPT_NAME='/insights' and strips /insights from PATH_INFO
+# For example: /insights/superset/welcome/ → PATH_INFO='/superset/welcome/', SCRIPT_NAME='/insights'
 application = DispatcherMiddleware(simple_app, {'/insights': app})
 
 if static_folder_path:
-    # First wrap with SharedDataMiddleware
-    application = SharedDataMiddleware(
-        application, 
+    # CRITICAL: Handle static files BEFORE DispatcherMiddleware routes them
+    # This ensures /insights/static/... requests are served directly
+    # Create SharedDataMiddleware once and reuse it
+    static_middleware = SharedDataMiddleware(
+        lambda e, s: None,  # Dummy app - we only need file serving
         {'/static': static_folder_path},
-        cache=True, 
+        cache=True,
         cache_timeout=3600
     )
     
-    # Then wrap with double static fix (this runs before SharedDataMiddleware, fixing PATH_INFO)
     original_application = application
-    def fix_double_static_at_root(environ, start_response):
-        """Fix /static/insights/static/... and /static/static/... patterns at root level"""
+    
+    def serve_static_files(environ, start_response):
+        """Serve static files for both /static/... and /insights/static/... paths"""
         path = environ.get('PATH_INFO', '')
-        original_path = path
+        
+        # Handle /insights/static/... requests directly
+        if path.startswith('/insights/static/'):
+            # Strip /insights prefix for SharedDataMiddleware
+            new_path = path.replace('/insights/static/', '/static/', 1)
+            environ['PATH_INFO'] = new_path
+            return static_middleware(environ, start_response)
+        
+        # Handle /static/... requests (fallback for direct static requests)
+        if path.startswith('/static/'):
+            return static_middleware(environ, start_response)
         
         # Fix /static/insights/static/... → /insights/static/...
-        # This happens when templates generate /insights/static/... but something adds /static/ at the beginning
         if path.startswith('/static/insights/static/'):
             new_path = path.replace('/static/insights/static/', '/insights/static/')
             environ['PATH_INFO'] = new_path
-            print(f"🔧 Fixed /static/insights/static/ at root: {path} → {new_path}")
-            # Redirect to the correct path so DispatcherMiddleware can route it properly
-            query_string = environ.get('QUERY_STRING', '')
-            new_location = new_path
-            if query_string:
-                new_location += '?' + query_string
-            response = Response(
-                status=301,  # Permanent redirect
-                headers=[('Location', new_location)]
-            )
-            return response(environ, start_response)
+            # Recursively call this function to handle the corrected path
+            return serve_static_files(environ, start_response)
         
-        # Fix double /static/static/ in path (e.g., /insights/static/static/appbuilder/...)
+        # Fix double /static/static/ in path
         if '/static/static/' in path:
             new_path = path.replace('/static/static/', '/static/')
             environ['PATH_INFO'] = new_path
-            print(f"🔧 Fixed double static at root: {path} → {new_path}")
+            # Recursively call this function to handle the corrected path
+            return serve_static_files(environ, start_response)
         
-        # Pass through to SharedDataMiddleware
+        # Pass through to DispatcherMiddleware for non-static requests
         return original_application(environ, start_response)
     
-    application = fix_double_static_at_root
+    application = serve_static_files
 
 if __name__ == '__main__':
     from werkzeug.serving import run_simple
