@@ -25,6 +25,7 @@ import {
   t,
   isFeatureEnabled,
   getClientErrorObject,
+  ensureIsArray,
 } from '@superset-ui/core';
 import { getControlsState } from 'src/explore/store';
 import {
@@ -184,7 +185,11 @@ const v1ChartDataRequest = async (
   const allowDomainSharding =
     // eslint-disable-next-line camelcase
     domainShardingEnabled && requestParams?.dashboard_id;
-  const url = getChartDataUri({
+  
+  // CRITICAL: Get relative path from getChartDataUri (not full URL)
+  // Pass it as 'endpoint' parameter, NOT 'url' parameter
+  // SupersetClient.getUrl() will construct the full URL using window.location.hostname
+  const endpoint = getChartDataUri({
     path: '/api/v1/chart/data',
     qs,
     allowDomainSharding,
@@ -192,7 +197,7 @@ const v1ChartDataRequest = async (
 
   const querySettings = {
     ...requestParams,
-    url,
+    endpoint,  // Use 'endpoint' instead of 'url' - SupersetClient will construct full URL
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
     parseMethod,
@@ -211,24 +216,9 @@ export async function getChartDataRequest({
   requestParams = {},
   ownState = {},
 }) {
-  // DEBUG: Log chart data request details
   const chartId = formData?.slice_id || formData?.chart_id || 'unknown';
   const datasource = formData?.datasource || 'unknown';
   const vizType = formData?.viz_type || 'unknown';
-  
-  console.log(
-    `📊 [Chart Query] Starting chart data request:`,
-    {
-      chartId,
-      datasource,
-      vizType,
-      resultFormat,
-      resultType,
-      force,
-      method,
-      hasOwnState: Object.keys(ownState || {}).length > 0,
-    }
-  );
 
   let querySettings = {
     ...requestParams,
@@ -248,7 +238,6 @@ export async function getChartDataRequest({
   
   try {
     if (useLegacyApi) {
-      console.log(`📊 [Chart Query] Using legacy API for chart ${chartId}`);
       requestPromise = legacyChartDataRequest(
         formData,
         resultFormat,
@@ -259,7 +248,6 @@ export async function getChartDataRequest({
         parseMethod,
       );
     } else {
-      console.log(`📊 [Chart Query] Using v1 API for chart ${chartId}`);
       requestPromise = v1ChartDataRequest(
         formData,
         resultFormat,
@@ -273,21 +261,16 @@ export async function getChartDataRequest({
     }
     
     const result = await requestPromise;
-    const duration = Date.now() - startTime;
-    console.log(
-      `✅ [Chart Query] Chart data request succeeded:`,
-      {
-        chartId,
-        datasource,
-        vizType,
-        duration: `${duration}ms`,
-        resultType: typeof result,
-        hasResult: !!result,
-      }
-    );
     return result;
   } catch (error) {
     const duration = Date.now() - startTime;
+    const isNetworkError = 
+      error?.name === 'TypeError' || 
+      error?.name === 'NetworkError' ||
+      error?.message?.includes('Failed to fetch') ||
+      error?.message?.includes('Network error') ||
+      !error?.status; // No status means network error (CORS, connection refused, etc.)
+    
     console.error(
       `❌ [Chart Query] Chart data request failed:`,
       {
@@ -300,8 +283,13 @@ export async function getChartDataRequest({
         errorStack: error?.stack,
         status: error?.status,
         statusText: error?.statusText,
+        isNetworkError,
       }
     );
+    
+    // For network errors (CORS, connection issues), don't retry automatically
+    // The frontend will show the error and user can retry manually
+    // Retrying automatically could cause infinite loops
     throw error;
   }
 }
@@ -442,7 +430,17 @@ export function handleChartDataResponse(response, json, useLegacyApi) {
     switch (response.status) {
       case 200:
         // Query results returned synchronously, meaning query was already cached.
-        return Promise.resolve(result);
+        // CRITICAL: Ensure result is always an array to prevent forEach errors
+        // The result might be undefined, null, or not an array, so we need to normalize it
+        const normalizedResult = ensureIsArray(result);
+        // ensureIsArray always returns an array, but log if original was not an array for debugging
+        if (!Array.isArray(result) && result !== undefined && result !== null) {
+          console.warn(
+            `⚠️ [Chart Response] Normalized non-array result for status 200:`,
+            { original: result, normalized: normalizedResult }
+          );
+        }
+        return Promise.resolve(normalizedResult);
       case 202:
         // Query is running asynchronously and we must await the results
         if (useLegacyApi) {
@@ -455,7 +453,8 @@ export function handleChartDataResponse(response, json, useLegacyApi) {
         );
     }
   }
-  return json.result;
+  // For non-async queries, ensure json.result is also an array
+  return ensureIsArray(json.result);
 }
 
 export function exploreJSON(
@@ -500,7 +499,19 @@ export function exploreJSON(
         handleChartDataResponse(response, json, useLegacyApi),
       )
       .then(queriesResponse => {
-        queriesResponse.forEach(resultItem =>
+        // CRITICAL: Guard against undefined/null queriesResponse
+        if (!queriesResponse) {
+          console.error(
+            `❌ [Chart Query] queriesResponse is undefined/null for chart ${key}. ` +
+            `This should not happen. Returning empty array.`
+          );
+          return dispatch(chartUpdateSucceeded([], key));
+        }
+        
+        // Ensure queriesResponse is an array
+        const responseArray = Array.isArray(queriesResponse) ? queriesResponse : [queriesResponse];
+        
+        responseArray.forEach(resultItem =>
           dispatch(
             logEvent(LOG_ACTIONS_LOAD_CHART, {
               slice_id: key,
@@ -523,7 +534,7 @@ export function exploreJSON(
             }),
           ),
         );
-        return dispatch(chartUpdateSucceeded(queriesResponse, key));
+        return dispatch(chartUpdateSucceeded(responseArray, key));
       })
       .catch(response => {
         // DEBUG: Log chart query error details
@@ -545,21 +556,11 @@ export function exploreJSON(
         );
         
         if (isFeatureEnabled(FeatureFlag.GlobalAsyncQueries)) {
-          console.log(`📊 [Chart Query] Using async queries, dispatching chartUpdateFailed`);
           return dispatch(chartUpdateFailed([response], key));
         }
 
         const appendErrorLog = (errorDetails, isCached) => {
-          console.log(
-            `📊 [Chart Query] Logging error event:`,
-            {
-              chartId: key,
-              errorDetails,
-              isCached,
-              datasource: formData.datasource,
-              duration: Logger.getTimestamp() - logStart,
-            }
-          );
+          // Removed debug log - only log errors
           dispatch(
             logEvent(LOG_ACTIONS_LOAD_CHART, {
               slice_id: key,

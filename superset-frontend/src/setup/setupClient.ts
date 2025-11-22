@@ -51,18 +51,7 @@ export default function setupClient(customConfig: Partial<ClientConfig> = {}) {
     ...customConfig,
   };
 
-  // Log what baseUrl we're using
-  console.log('🔧 SupersetClient configuration:');
-  console.log('  baseUrl:', config.baseUrl);
-  console.log('  Full config:', config);
-  
-  // Warn if baseUrl doesn't include /insights
-  if (config.baseUrl && !config.baseUrl.includes('/insights')) {
-    console.warn('⚠️  WARNING: baseUrl does not include /insights prefix:', config.baseUrl);
-    console.warn('   All API calls may fail or require redirects!');
-  } else if (config.baseUrl && config.baseUrl.includes('/insights')) {
-    console.log('✅ baseUrl correctly includes /insights prefix');
-  }
+  // Removed debug logs - only log errors
 
   // Configure SupersetClient synchronously first
   SupersetClient.configure(config);
@@ -71,10 +60,7 @@ export default function setupClient(customConfig: Partial<ClientConfig> = {}) {
   try {
     SupersetClient.init();
 
-    // Log successful configuration for debugging
-    logging.debug('SupersetClient initialized with baseUrl:', config.baseUrl);
-    console.log('✅ SupersetClient initialized successfully');
-    console.log('📊 API call logging enabled - check console for API requests');
+    // Removed debug logs - only log errors
   } catch (error) {
     logging.warn('Error initializing SupersetClient', error);
     console.error('❌ Failed to initialize SupersetClient:', error);

@@ -867,66 +867,94 @@ else
             echo "🔨 Building WebSocket server (existing build appears invalid)..."
         fi
     else
-        # No build found - must build
-        NEEDS_BUILD=true
-        echo "🔨 Building WebSocket server (dist/index.js not found - Dockerfile build may have failed)..."
+        # No build found - check if we can rebuild
+        # CRITICAL: In production (Docker), src/ directory is NOT copied (to save space)
+        # If dist/index.js is missing and src/ is also missing, we cannot rebuild
+        if [ ! -d "src" ] || [ ! -f "src/index.ts" ]; then
+            echo "❌ Error: dist/index.js not found and src/index.ts not available"
+            echo "   💡 This indicates the Dockerfile build stage failed or dist/ was not copied correctly"
+            echo "   💡 Cannot rebuild in production without source files"
+            echo "   💡 WebSocket features will fall back to HTTP polling (this is normal)"
+            cd /app
+            WEBSOCKET_SHOULD_START=false
+            NEEDS_BUILD=false
+        else
+            # Source files exist - can rebuild
+            NEEDS_BUILD=true
+            echo "🔨 Building WebSocket server (dist/index.js not found - will rebuild from src/)..."
+        fi
     fi
     
     if [ "$NEEDS_BUILD" = "true" ]; then
-        echo "🔨 Building WebSocket server TypeScript code..."
-        
-        # CRITICAL: Temporarily disable set -e for build to prevent script exit on build failures
-        set +e
-        
-        # Verify node_modules exists (should be copied from Dockerfile build stage)
-        if [ ! -d "node_modules" ]; then
-            echo "⚠️  Warning: node_modules not found. Installing dependencies..."
-            npm install --no-audit 2>/dev/null || {
-                echo "❌ Error: Failed to install dependencies"
-                BUILD_ERROR="npm install failed - node_modules missing"
-            }
-        fi
-        
-        # Check if TypeScript is available in node_modules (from build stage)
-        # First check if node_modules exists and has TypeScript
-        TSC_PATH=""
-        if [ -f "node_modules/.bin/tsc" ]; then
-            TSC_PATH="./node_modules/.bin/tsc"
-            echo "   ✅ Found TypeScript in node_modules/.bin/tsc"
-        elif [ -d "node_modules/typescript" ] && [ -f "node_modules/typescript/bin/tsc" ]; then
-            TSC_PATH="./node_modules/typescript/bin/tsc"
-            echo "   ✅ Found TypeScript in node_modules/typescript/bin/tsc"
-        elif command -v tsc &> /dev/null; then
-            TSC_PATH="tsc"
-            echo "   ✅ Found TypeScript in PATH"
-        elif command -v npx &> /dev/null; then
-            # Check if TypeScript package exists in node_modules
-            if [ -d "node_modules/typescript" ] || npm list typescript &> /dev/null 2>&1; then
-                TSC_PATH="npx"
-                echo "   ✅ Using npx to run TypeScript"
-            else
-                echo "   ⚠️  TypeScript not found in node_modules, installing..."
-                # Install TypeScript - this should work since we have npm
-                if npm install --save-dev typescript &>/dev/null; then
-                    if [ -f "node_modules/.bin/tsc" ]; then
-                        TSC_PATH="./node_modules/.bin/tsc"
-                        echo "   ✅ TypeScript installed successfully"
-                    elif [ -f "node_modules/typescript/bin/tsc" ]; then
-                        TSC_PATH="./node_modules/typescript/bin/tsc"
-                        echo "   ✅ TypeScript installed successfully"
+        # CRITICAL: Verify src/index.ts exists before attempting build
+        if [ ! -f "src/index.ts" ]; then
+            echo "❌ Error: src/index.ts not found - cannot build"
+            echo "   💡 Current directory: $(pwd)"
+            echo "   💡 Files in current directory:"
+            ls -la | head -20
+            echo "   💡 Note: src/index.ts is required for building but is missing"
+            echo "   💡 This indicates the Dockerfile build stage failed or src/ was not copied correctly"
+            echo "❌ Error: Failed to build WebSocket server. Skipping."
+            echo "   Build error: src/index.ts not found and dist/index.js not available"
+            echo "   💡 WebSocket features will fall back to HTTP polling (this is normal)"
+            echo "   💡 Check /tmp/websocket.log for build errors"
+            cd /app
+            WEBSOCKET_SHOULD_START=false
+        else
+            echo "🔨 Building WebSocket server TypeScript code..."
+            
+            # CRITICAL: Temporarily disable set -e for build to prevent script exit on build failures
+            set +e
+            
+            # Verify node_modules exists (should be copied from Dockerfile build stage)
+            if [ ! -d "node_modules" ]; then
+                echo "⚠️  Warning: node_modules not found. Installing dependencies..."
+                npm install --no-audit 2>/dev/null || {
+                    echo "❌ Error: Failed to install dependencies"
+                    BUILD_ERROR="npm install failed - node_modules missing"
+                }
+            fi
+            
+            # Check if TypeScript is available in node_modules (from build stage)
+            # First check if node_modules exists and has TypeScript
+            TSC_PATH=""
+            if [ -f "node_modules/.bin/tsc" ]; then
+                TSC_PATH="./node_modules/.bin/tsc"
+                echo "   ✅ Found TypeScript in node_modules/.bin/tsc"
+            elif [ -d "node_modules/typescript" ] && [ -f "node_modules/typescript/bin/tsc" ]; then
+                TSC_PATH="./node_modules/typescript/bin/tsc"
+                echo "   ✅ Found TypeScript in node_modules/typescript/bin/tsc"
+            elif command -v tsc &> /dev/null; then
+                TSC_PATH="tsc"
+                echo "   ✅ Found TypeScript in PATH"
+            elif command -v npx &> /dev/null; then
+                # Check if TypeScript package exists in node_modules
+                if [ -d "node_modules/typescript" ] || npm list typescript &> /dev/null 2>&1; then
+                    TSC_PATH="npx"
+                    echo "   ✅ Using npx to run TypeScript"
+                else
+                    echo "   ⚠️  TypeScript not found in node_modules, installing..."
+                    # Install TypeScript - this should work since we have npm
+                    if npm install --save-dev typescript &>/dev/null; then
+                        if [ -f "node_modules/.bin/tsc" ]; then
+                            TSC_PATH="./node_modules/.bin/tsc"
+                            echo "   ✅ TypeScript installed successfully"
+                        elif [ -f "node_modules/typescript/bin/tsc" ]; then
+                            TSC_PATH="./node_modules/typescript/bin/tsc"
+                            echo "   ✅ TypeScript installed successfully"
+                        else
+                            TSC_PATH="npx"
+                            echo "   ⚠️  Using npx as fallback"
+                        fi
                     else
                         TSC_PATH="npx"
-                        echo "   ⚠️  Using npx as fallback"
+                        echo "   ⚠️  TypeScript installation failed, using npx as fallback"
                     fi
-                else
-                    TSC_PATH="npx"
-                    echo "   ⚠️  TypeScript installation failed, using npx as fallback"
                 fi
+            else
+                echo "   ❌ Error: Neither tsc nor npx found in PATH"
+                BUILD_ERROR="TypeScript compiler not available"
             fi
-        else
-            echo "   ❌ Error: Neither tsc nor npx found in PATH"
-            BUILD_ERROR="TypeScript compiler not available"
-        fi
         
         # Clean previous build to ensure fresh build
         if [ -d "dist" ]; then
@@ -1146,30 +1174,9 @@ else
                 WEBSOCKET_SHOULD_START=false
             fi
         fi
-    else
-        # Build not needed - verify the pre-built dist/index.js exists and is valid
-        if [ -f "dist/index.js" ]; then
-            # Verify it's a valid JavaScript file
-            if head -1 dist/index.js 2>/dev/null | grep -q "use strict\|function\|const\|var\|let\|import\|export" 2>/dev/null; then
-                echo "✅ Using pre-built WebSocket server from Dockerfile"
-                echo "   Build file: dist/index.js (from Dockerfile build stage)"
-            else
-                echo "⚠️  Warning: dist/index.js exists but appears invalid"
-                echo "   Attempting to rebuild..."
-                NEEDS_BUILD=true
-                # Fall through to build logic above (but we already checked, so skip)
-                echo "   ⚠️  Invalid build detected, but rebuild logic already processed"
-                echo "   💡 Check Dockerfile build logs for WebSocket build errors"
-                WEBSOCKET_SHOULD_START=false
-            fi
-        else
-            echo "❌ Error: dist/index.js not found and build not needed"
-            echo "   This indicates the Dockerfile build stage failed"
-            echo "   Check Docker build logs for WebSocket build errors"
-            echo "   💡 WebSocket features will fall back to HTTP polling"
-            WEBSOCKET_SHOULD_START=false
-        fi
     fi
+    # Note: The case when NEEDS_BUILD=false is already handled above (lines 852-886)
+    # where we check if dist/index.js exists and is valid
     
     # Create config.json if it doesn't exist or update JWT secret if needed
     # Only create config if we're still going to start the server
@@ -1307,28 +1314,73 @@ print(secret)
             fi
             
             if [ "$WEBSOCKET_SHOULD_START" = "true" ]; then
-                # Start from the correct directory
-                npm start > "$WEBSOCKET_LOG" 2>&1 &
-                WEBSOCKET_PID=$!
-                
-                sleep 2  # Give server time to start
-                
-                # Check if server started successfully (with retries)
-                WEBSOCKET_STARTED=false
-                for i in {1..3}; do
-                    if ps -p $WEBSOCKET_PID > /dev/null 2>&1 || pgrep -f "node.*dist/index.js" > /dev/null; then
-                        WS_PID=$(pgrep -f "node.*dist/index.js" | head -1 || echo "$WEBSOCKET_PID")
-                        if [ -n "$WS_PID" ] && ps -p $WS_PID > /dev/null 2>&1; then
-                            WEBSOCKET_PID=$WS_PID
-                            echo "✅ WebSocket server started successfully (PID: $WEBSOCKET_PID)"
-                            WEBSOCKET_STARTED=true
-                            break
-                        fi
+                # Verify dist/index.js exists before starting
+                if [ ! -f "dist/index.js" ]; then
+                    echo "❌ Error: dist/index.js not found. Cannot start WebSocket server."
+                    echo "   Check build logs above for errors."
+                    WEBSOCKET_SHOULD_START=false
+                else
+                    # Verify dist/index.js is valid
+                    if ! head -1 dist/index.js 2>/dev/null | grep -q "use strict\|function\|const\|var\|let\|import\|export" 2>/dev/null; then
+                        echo "❌ Error: dist/index.js exists but appears invalid."
+                        echo "   First line: $(head -1 dist/index.js 2>/dev/null | head -c 100)"
+                        WEBSOCKET_SHOULD_START=false
+                    else
+                        # Start from the correct directory
+                        echo "🚀 Starting WebSocket server: npm start"
+                        npm start > "$WEBSOCKET_LOG" 2>&1 &
+                        WEBSOCKET_PID=$!
+                        
+                        echo "   Started with PID: $WEBSOCKET_PID"
+                        echo "   Log file: $WEBSOCKET_LOG"
+                        
+                        sleep 3  # Give server more time to start (increased from 2 to 3)
+                        
+                        # Check if server started successfully (with retries and better pattern matching)
+                        WEBSOCKET_STARTED=false
+                        for i in {1..5}; do
+                            # Try multiple patterns to find the process
+                            WS_PID=""
+                            
+                            # Check if the background job PID is still running
+                            if ps -p $WEBSOCKET_PID > /dev/null 2>&1; then
+                                WS_PID=$WEBSOCKET_PID
+                            fi
+                            
+                            # Try to find by process pattern (multiple patterns)
+                            if [ -z "$WS_PID" ]; then
+                                WS_PID=$(pgrep -f "node.*dist/index.js.*start" 2>/dev/null | head -1)
+                            fi
+                            if [ -z "$WS_PID" ]; then
+                                WS_PID=$(pgrep -f "node.*dist/index.js" 2>/dev/null | head -1)
+                            fi
+                            if [ -z "$WS_PID" ]; then
+                                WS_PID=$(pgrep -f "superset-websocket" 2>/dev/null | head -1)
+                            fi
+                            
+                            # Verify the PID is actually running
+                            if [ -n "$WS_PID" ] && ps -p $WS_PID > /dev/null 2>&1; then
+                                WEBSOCKET_PID=$WS_PID
+                                echo "✅ WebSocket server started successfully (PID: $WEBSOCKET_PID)"
+                                WEBSOCKET_STARTED=true
+                                break
+                            fi
+                            
+                            # Check if the process crashed (check log for errors)
+                            if [ -f "$WEBSOCKET_LOG" ]; then
+                                if grep -q "Error\|error\|Exception\|exception\|Cannot\|cannot" "$WEBSOCKET_LOG" 2>/dev/null; then
+                                    echo "   ⚠️  Error detected in log (attempt $i/5), checking..."
+                                    # Don't break yet - give it more time
+                                fi
+                            fi
+                            
+                            if [ $i -lt 5 ]; then
+                                echo "   Waiting for WebSocket server to start... (attempt $i/5)"
+                                sleep 2
+                            fi
+                        done
                     fi
-                    if [ $i -lt 3 ]; then
-                        sleep 2
-                    fi
-                done
+                fi
                 
                 if [ "$WEBSOCKET_STARTED" = "false" ]; then
                     echo "⚠️  Warning: WebSocket server may not have started. Check logs: /tmp/websocket.log"
@@ -1396,10 +1448,11 @@ print(secret)
             fi
         fi
     fi
+    fi  # Close if [ "$WEBSOCKET_SHOULD_START" != "true" ] from line 1183
     
     # Return to app directory
     cd /app
-fi
+fi  # Close if [ ! -d "/app/superset-websocket" ] from line 819
 
 # ========================
 # Start Flask Application
@@ -1441,14 +1494,34 @@ fi
 # Check WebSocket status and show logs if failed
 # Use multiple patterns to find the WebSocket server process
 WEBSOCKET_PID_FOUND=""
+
+# First check if WEBSOCKET_PID is set and running
 if [ -n "$WEBSOCKET_PID" ] && ps -p $WEBSOCKET_PID > /dev/null 2>&1; then
     WEBSOCKET_PID_FOUND="$WEBSOCKET_PID"
-elif pgrep -f "node.*dist/index.js.*start" > /dev/null; then
-    WEBSOCKET_PID_FOUND=$(pgrep -f "node.*dist/index.js.*start" | head -1)
-elif pgrep -f "node.*dist/index.js" > /dev/null; then
-    WEBSOCKET_PID_FOUND=$(pgrep -f "node.*dist/index.js" | head -1)
-elif pgrep -f "superset-websocket" > /dev/null; then
-    WEBSOCKET_PID_FOUND=$(pgrep -f "superset-websocket" | head -1)
+else
+    # Try multiple patterns to find the process
+    # Pattern 1: node dist/index.js start (exact command)
+    if pgrep -f "node.*dist/index.js.*start" > /dev/null 2>&1; then
+        WEBSOCKET_PID_FOUND=$(pgrep -f "node.*dist/index.js.*start" 2>/dev/null | head -1)
+    # Pattern 2: node dist/index.js (without start)
+    elif pgrep -f "node.*dist/index.js" > /dev/null 2>&1; then
+        WEBSOCKET_PID_FOUND=$(pgrep -f "node.*dist/index.js" 2>/dev/null | head -1)
+    # Pattern 3: superset-websocket
+    elif pgrep -f "superset-websocket" > /dev/null 2>&1; then
+        WEBSOCKET_PID_FOUND=$(pgrep -f "superset-websocket" 2>/dev/null | head -1)
+    # Pattern 4: Check all node processes and filter for dist/index.js
+    else
+        # Last resort: check all node processes and see if any are running dist/index.js
+        for pid in $(pgrep -f "node" 2>/dev/null); do
+            if ps -p $pid > /dev/null 2>&1; then
+                # Check if this process is running dist/index.js
+                if ps -p $pid -o args= 2>/dev/null | grep -q "dist/index.js"; then
+                    WEBSOCKET_PID_FOUND=$pid
+                    break
+                fi
+            fi
+        done
+    fi
 fi
 
 if [ -n "$WEBSOCKET_PID_FOUND" ] && ps -p $WEBSOCKET_PID_FOUND > /dev/null 2>&1; then

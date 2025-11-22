@@ -215,8 +215,10 @@ const updateHistory = debounce(
         stateModifier = 'pushState';
       }
       // avoid race condition in case user changes route before explore updates the url
-      if (window.location.pathname.startsWith('/explore')) {
-        const url = mountExploreUrl(
+      // Check for both /explore (relative) and /insights/explore (absolute) paths
+      const pathname = window.location.pathname;
+      if (pathname.includes('/explore')) {
+        let url = mountExploreUrl(
           standalone ? URL_PARAMS.standalone.name : null,
           {
             [URL_PARAMS.formDataKey.name]: key,
@@ -224,6 +226,21 @@ const updateHistory = debounce(
           },
           force,
         );
+        // window.history.pushState/replaceState don't respect React Router's basename
+        // So we need to prepend /insights if the URL doesn't already include it
+        if (!url.startsWith('/insights')) {
+          // Get APPLICATION_ROOT from bootstrap data
+          let basePath = '/insights';
+          try {
+            const bootstrapData = window.bootstrapData || window.BOOTSTRAP_DATA;
+            if (bootstrapData?.common?.conf?.APPLICATION_ROOT) {
+              basePath = bootstrapData.common.conf.APPLICATION_ROOT;
+            }
+          } catch (e) {
+            // Fallback to default
+          }
+          url = `${basePath}${url}`;
+        }
         window.history[stateModifier](payload, title, url);
       }
     } catch (e) {

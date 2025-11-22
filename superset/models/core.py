@@ -518,7 +518,7 @@ class Database(Model, AuditMixinNullable, ImportExportMixin):  # pylint: disable
         )
 
         masked_url = self.get_password_masked_url(sqlalchemy_url)
-        logger.debug("Database._get_sqla_engine(). Masked URL: %s", str(masked_url))
+        # Debug log removed per user request to reduce log noise
 
         if self.impersonate_user:
             # PR #30674 changed the signature of the method to include database.

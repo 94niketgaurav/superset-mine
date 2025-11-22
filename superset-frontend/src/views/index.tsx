@@ -42,7 +42,9 @@ const suppressChromeExtensionError = (event: ErrorEvent | PromiseRejectionEvent)
     typeof errorMessage === 'string' &&
     (errorMessage.includes('listener indicated an asynchronous response') ||
      errorMessage.includes('message channel closed') ||
-     errorMessage.includes('asynchronous response') && errorMessage.includes('channel closed'))
+     (errorMessage.includes('asynchronous response') && errorMessage.includes('channel closed')) ||
+     errorMessage.includes('A listener indicated an asynchronous response') ||
+     (errorMessage.includes('returning true') && errorMessage.includes('message channel')))
   ) {
     event.preventDefault();
     if (event instanceof ErrorEvent) {
@@ -72,8 +74,10 @@ console.error = (...args: any[]) => {
     
     return (
       message.includes('listener indicated an asynchronous response') ||
+      message.includes('A listener indicated an asynchronous response') ||
       (message.includes('asynchronous response') && message.includes('channel closed')) ||
-      (message.includes('message channel closed') && message.includes('listener'))
+      (message.includes('message channel closed') && message.includes('listener')) ||
+      (message.includes('returning true') && message.includes('message channel'))
     );
   });
   

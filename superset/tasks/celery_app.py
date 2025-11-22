@@ -38,10 +38,30 @@ from . import cache, scheduler, async_queries  # async_queries required for asyn
 
 # Explicitly import async query tasks to ensure they're registered
 # This ensures load_chart_data_into_cache and load_explore_json_into_cache are available
+# CRITICAL: These imports MUST happen after celery_app is created to ensure tasks are registered
 from .async_queries import (  # noqa: F401
     load_chart_data_into_cache,
     load_explore_json_into_cache,
 )
+
+# Verify tasks are registered (for debugging)
+import logging
+logger = logging.getLogger(__name__)
+try:
+    registered_tasks = celery_app.tasks.keys()
+    async_tasks = [
+        task_name for task_name in registered_tasks 
+        if 'load_chart_data_into_cache' in task_name or 'load_explore_json_into_cache' in task_name
+    ]
+    if async_tasks:
+        logger.info(f"✅ Async query tasks registered: {', '.join(async_tasks)}")
+    else:
+        logger.warning(
+            "⚠️  Async query tasks not found in registered tasks. "
+            "Available tasks: " + ', '.join(list(registered_tasks)[:10]) + "..."
+        )
+except Exception as e:
+    logger.warning(f"⚠️  Could not verify async query task registration: {e}")
 
 # Export the celery app globally for Celery (as run on the cmd line) to find
 app = celery_app

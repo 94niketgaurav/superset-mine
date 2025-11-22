@@ -46,20 +46,30 @@ export function getChartKey(explore) {
 
 let requestCounter = 0;
 export function getHostName(allowDomainSharding = false) {
+  // CRITICAL: Always return current hostname unless domain sharding is explicitly enabled
+  // This ensures subdomains are preserved (e.g., testinsights.okjeeves.tech)
+  if (!allowDomainSharding) {
+    return window.location.hostname;
+  }
+  
   let currentIndex = 0;
-  if (allowDomainSharding) {
+  if (allowDomainSharding && availableDomains.length > 1) {
     currentIndex = requestCounter % availableDomains.length;
     requestCounter += 1;
 
     // if domain sharding is enabled, skip main domain for fetching chart API
     // leave main domain free for other calls like fav star, save change, etc.
     // to make dashboard be responsive when it's loading large number of charts
-    if (currentIndex === 0) {
+    if (currentIndex === 0 && availableDomains.length > 1) {
       currentIndex += 1;
       requestCounter += 1;
     }
   }
-  return availableDomains[currentIndex];
+  // Ensure we don't go out of bounds
+  if (currentIndex >= availableDomains.length) {
+    currentIndex = 0;
+  }
+  return availableDomains[currentIndex] || window.location.hostname;
 }
 
 export function getAnnotationJsonUrl(slice_id, force) {
@@ -93,9 +103,11 @@ export function getURIDirectory(endpointType = 'base') {
 }
 
 export function mountExploreUrl(endpointType, extraSearch = {}, force = false) {
-  const uri = new URI('/');
+  // CRITICAL: React Router has basename='/insights'
+  // Return paths relative to basename for React Router's history.push() compatibility
+  // Callers using window.history.pushState() should prepend /insights themselves
   const directory = getURIDirectory(endpointType);
-  const search = uri.search(true);
+  const search = {};
   Object.keys(extraSearch).forEach(key => {
     search[key] = extraSearch[key];
   });
@@ -105,22 +117,41 @@ export function mountExploreUrl(endpointType, extraSearch = {}, force = false) {
     }
     search.standalone = DashboardStandaloneMode.HideNav;
   }
-  return uri.directory(directory).search(search).toString();
+
+  // Return path relative to basename (React Router will prepend basename automatically)
+  const uri = new URI(directory);
+  return uri.search(search).toString();
 }
 
 export function getChartDataUri({ path, qs, allowDomainSharding = false }) {
-  // The search params from the window.location are carried through,
-  // but can be specified with curUrl (used for unit tests to spoof
-  // the window.location).
+  // CRITICAL: Prepend /insights prefix to all API paths
+  // This ensures URLs work correctly when Superset is mounted under /insights
+  const applicationRoot = '/insights';
+  const prefixedPath = path.startsWith(applicationRoot) ? path : `${applicationRoot}${path}`;
+  
+  // CRITICAL: Return a relative path URI object, NOT a full URL
+  // SupersetClient.getUrl() will construct the full URL using window.location.hostname
+  // This prevents malformed URLs where full URLs get appended to page paths
   let uri = new URI({
-    protocol: window.location.protocol.slice(0, -1),
-    hostname: getHostName(allowDomainSharding),
-    port: window.location.port ? window.location.port : '',
-    path,
+    path: prefixedPath,
   });
   if (qs) {
     uri = uri.search(qs);
   }
+  
+  // LOG: Track URL generation for debugging
+  console.log('🔗 [getChartDataUri] Generating relative path:', {
+    inputPath: path,
+    prefixedPath,
+    currentHostname: window.location.hostname,
+    currentProtocol: window.location.protocol,
+    allowDomainSharding,
+    hasQueryString: !!qs,
+    relativePath: uri.toString(),
+  });
+  
+  // Return URI object with relative path (no hostname/protocol)
+  // SupersetClient will construct the full URL using window.location.hostname
   return uri;
 }
 
@@ -148,7 +179,30 @@ export function getExploreUrl({
 
   let uri = getChartDataUri({ path: '/', allowDomainSharding });
   if (curUrl) {
-    uri = URI(URI(curUrl).search());
+    // CRITICAL: If curUrl is a full URL, extract only the search params
+    // Don't use the full URL as it could cause malformed URLs
+    if (typeof curUrl === 'string' && (curUrl.startsWith('http://') || curUrl.startsWith('https://'))) {
+      // Full URL provided - extract search params only
+      try {
+        const urlObj = new URL(curUrl);
+        // Extract search string (includes the '?' if present, or empty string)
+        const searchString = urlObj.search || '';
+        uri = URI(searchString || '?'); // URI('') might not work, use '?' as fallback
+      } catch (e) {
+        // Invalid URL format - try to extract search params manually
+        const searchMatch = curUrl.match(/[?#](.*)/);
+        if (searchMatch && searchMatch[1]) {
+          uri = URI('?' + searchMatch[1]);
+        } else {
+          // No search params found - keep the original uri from getChartDataUri
+          // This maintains backward compatibility
+        }
+      }
+    } else {
+      // Relative URL, path, or non-string - use original logic
+      // This maintains backward compatibility with existing code
+      uri = URI(URI(curUrl).search());
+    }
   }
 
   const directory = getURIDirectory(endpointType);

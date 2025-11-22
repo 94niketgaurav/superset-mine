@@ -118,29 +118,77 @@ const fetchCachedData = async (
   return { status, data };
 };
 
-// Timeout for async queries (10 minutes default, configurable)
-const ASYNC_QUERY_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
+// Timeout values will be read from config (set via environment variables)
+// Defaults are provided as fallback
+let ASYNC_QUERY_TIMEOUT_MS = 1 * 60 * 1000; // Default: 1 minute
+let NO_ACTIVITY_TIMEOUT_MS = 30 * 1000; // Default: 30 seconds
 
 export const waitForAsyncData = async (asyncResponse: AsyncEvent) =>
   new Promise((resolve, reject) => {
     const jobId = asyncResponse.job_id;
     logging.debug(`Setting up listener for async job_id: ${jobId}`);
     
-    // Set up timeout to prevent infinite waiting
-    const timeoutId = setTimeout(() => {
-      removeListener(jobId);
-      const error = new Error(
-        `Async query timeout: Job ${jobId} did not complete within ${ASYNC_QUERY_TIMEOUT_MS / 1000}s`
-      );
-      logging.error(`⏱️  ${error.message}`);
-      reject(error);
-    }, ASYNC_QUERY_TIMEOUT_MS);
+    // Read timeout values from config (set via environment variables)
+    // These are updated in init() function when config is loaded
+    const asyncQueryTimeoutMs = config?.GLOBAL_ASYNC_QUERIES_TIMEOUT_MS || ASYNC_QUERY_TIMEOUT_MS;
+    const noActivityTimeoutMs = config?.GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS || NO_ACTIVITY_TIMEOUT_MS;
+    
+    let hasReceivedAnyEvent = false;
+    let timeoutId: number;
+    let noActivityTimeoutId: number;
+    
+    // Helper function to clear all timeouts
+    const clearAllTimeouts = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (noActivityTimeoutId) clearTimeout(noActivityTimeoutId);
+    };
+    
+    // Helper function to set overall timeout
+    const setOverallTimeout = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      timeoutId = window.setTimeout(() => {
+        removeListener(jobId);
+        clearAllTimeouts();
+        const error = new Error(
+          `Async query timeout: Job ${jobId} did not complete within ${asyncQueryTimeoutMs / 1000}s`
+        );
+        logging.error(`⏱️  ${error.message}`);
+        reject(error);
+      }, asyncQueryTimeoutMs);
+    };
+    
+    // Set up initial timeout to prevent infinite waiting (overall timeout)
+    setOverallTimeout();
+    
+    // Set up "no activity" timeout to detect stuck queries
+    // This fires if we don't receive ANY events (not even PENDING or RUNNING) within configured time
+    noActivityTimeoutId = window.setTimeout(() => {
+      if (!hasReceivedAnyEvent) {
+        removeListener(jobId);
+        clearAllTimeouts();
+        const error = new Error(
+          `Async query appears stuck: Job ${jobId} did not send any events (not even RUNNING status) within ${noActivityTimeoutMs / 1000}s`
+        );
+        logging.error(`⏱️  ${error.message}`);
+        reject(error);
+      }
+    }, noActivityTimeoutMs);
     
     const listener = async (asyncEvent: AsyncEvent) => {
       logging.debug(`Listener triggered for job_id: ${jobId}, status: ${asyncEvent.status}`);
       
-      // Clear timeout when we receive an event
-      clearTimeout(timeoutId);
+      // Mark that we've received at least one event
+      hasReceivedAnyEvent = true;
+      
+      // Clear "no activity" timeout since we received an event
+      if (noActivityTimeoutId) {
+        clearTimeout(noActivityTimeoutId);
+        noActivityTimeoutId = 0;
+      }
+      
+      // Re-set overall timeout when we receive an event (prevents timeout if query takes longer)
+      // This ensures we don't timeout if query is progressing but taking time
+      setOverallTimeout();
       
       switch (asyncEvent.status) {
         case JOB_STATUS.DONE: {
@@ -202,6 +250,8 @@ export const waitForAsyncData = async (asyncResponse: AsyncEvent) =>
                   `type: array, length: ${data.length}, ` +
                   `first element keys: ${data.length > 0 && typeof data[0] === 'object' ? Object.keys(data[0]).join(', ') : 'N/A'}`
                 );
+                // Clear all timeouts before resolving
+                clearAllTimeouts();
                 resolve(data);
               } catch (dataError) {
                 // If data processing fails, log and reject with a helpful error
@@ -224,6 +274,8 @@ export const waitForAsyncData = async (asyncResponse: AsyncEvent) =>
         }
         case JOB_STATUS.ERROR: {
           logging.error(`Job ${jobId} failed with error`);
+          // Clear all timeouts for final state
+          clearAllTimeouts();
           const err = parseErrorJson(asyncEvent);
           reject(err);
           break;
@@ -231,11 +283,13 @@ export const waitForAsyncData = async (asyncResponse: AsyncEvent) =>
         default: {
           logging.debug(`Received event for job_id: ${jobId} with status: ${asyncEvent.status} (waiting for done/error)`);
           // Don't remove listener for non-final states - keep waiting
-          // Timeout will handle if it takes too long
+          // Timeout is already re-set in listener function above via setOverallTimeout()
           return; // Don't remove listener yet - keep waiting for final state
         }
       }
       // Only remove listener for final states (DONE or ERROR)
+      // Clear all timeouts for final states
+      clearAllTimeouts();
       removeListener(jobId);
     };
     
@@ -559,6 +613,16 @@ export const init = (appConfig?: AppConfig) => {
   // Reduced default polling delay from 500ms to 200ms for faster event detection
   // This makes async queries feel more responsive
   pollingDelayMs = config.GLOBAL_ASYNC_QUERIES_POLLING_DELAY || 200;
+  
+  // Read timeout values from config (set via environment variables)
+  ASYNC_QUERY_TIMEOUT_MS = config.GLOBAL_ASYNC_QUERIES_TIMEOUT_MS || 60000; // Default: 60 seconds
+  NO_ACTIVITY_TIMEOUT_MS = config.GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS || 30000; // Default: 30 seconds
+  
+  logging.debug(
+    `Async query timeouts configured: ` +
+    `overall=${ASYNC_QUERY_TIMEOUT_MS}ms, ` +
+    `no_activity=${NO_ACTIVITY_TIMEOUT_MS}ms`
+  );
 
   try {
     lastReceivedEventId = localStorage.getItem(LOCALSTORAGE_KEY);
