@@ -1293,26 +1293,80 @@ class DashboardRestApi(BaseSupersetModelRestApi):
         )
 
         if cache_payload.should_trigger_task():
-            self.incr_stats("async", self.thumbnail.__name__)
-            logger.info(
-                "Triggering thumbnail compute (dashboard id: %s) ASYNC",
-                str(dashboard.id),
-            )
-            screenshot_obj.cache.set(cache_key, ScreenshotCachePayload().to_dict())
-            cache_dashboard_thumbnail.delay(
-                current_user=current_user,
-                dashboard_id=dashboard.id,
-                force=False,
-                cache_key=cache_key,
-            )
-            return self.response(
-                202,
-                cache_key=cache_key,
-                dashboard_url=dashboard_url,
-                image_url=image_url,
-                task_updated_at=cache_payload.get_timestamp(),
-                task_status=cache_payload.get_status(),
-            )
+            # Check if async queries are enabled - if not, generate synchronously
+            from superset import is_feature_enabled
+            use_async = is_feature_enabled("GLOBAL_ASYNC_QUERIES")
+
+            if use_async:
+                self.incr_stats("async", self.thumbnail.__name__)
+                logger.info(
+                    "Triggering thumbnail compute (dashboard id: %s) ASYNC",
+                    str(dashboard.id),
+                )
+                screenshot_obj.cache.set(cache_key, ScreenshotCachePayload().to_dict())
+                cache_dashboard_thumbnail.delay(
+                    current_user=current_user,
+                    dashboard_id=dashboard.id,
+                    force=False,
+                    cache_key=cache_key,
+                )
+                return self.response(
+                    202,
+                    cache_key=cache_key,
+                    dashboard_url=dashboard_url,
+                    image_url=image_url,
+                    task_updated_at=cache_payload.get_timestamp(),
+                    task_status=cache_payload.get_status(),
+                )
+            else:
+                # Generate thumbnail synchronously when async queries are disabled
+                logger.info(
+                    "Triggering thumbnail compute (dashboard id: %s) SYNC",
+                    str(dashboard.id),
+                )
+                screenshot_obj.cache.set(
+                    cache_key, ScreenshotCachePayload().to_dict()
+                )
+                # Call synchronously (without .delay())
+                try:
+                    cache_dashboard_thumbnail(
+                        current_user=current_user,
+                        dashboard_id=dashboard.id,
+                        force=False,
+                        cache_key=cache_key,
+                    )
+                    # After sync generation, get the image from cache
+                    cache_payload = (
+                        screenshot_obj.get_from_cache_key(cache_key)
+                        or ScreenshotCachePayload()
+                    )
+                    image = cache_payload.get_image()
+                    if image:
+                        return Response(
+                            FileWrapper(image),
+                            mimetype="image/png",
+                            direct_passthrough=True,
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to generate thumbnail synchronously "
+                        "(dashboard id: %s): %s",
+                        str(dashboard.id),
+                        str(e),
+                    )
+                # If still not available or error occurred, return 202
+                cache_payload = (
+                    screenshot_obj.get_from_cache_key(cache_key)
+                    or ScreenshotCachePayload()
+                )
+                return self.response(
+                    202,
+                    cache_key=cache_key,
+                    dashboard_url=dashboard_url,
+                    image_url=image_url,
+                    task_updated_at=cache_payload.get_timestamp(),
+                    task_status=cache_payload.get_status(),
+                )
 
         self.incr_stats("from_cache", self.thumbnail.__name__)
         image = cache_payload.get_image()

@@ -488,6 +488,24 @@ class AsyncQueryManager:
             f"Read {len(results)} raw event(s) from stream: {stream_name}"
         )
         
+        # CRITICAL: If no results found and we have a last_id, try reading recent events as fallback
+        # This handles cases where events might have been missed or stream was trimmed
+        if not results and last_id:
+            logger.debug(
+                f"No events found after last_id {last_id}, trying to read recent events "
+                f"from stream: {stream_name} as fallback"
+            )
+            # Read last N events from the stream to catch up
+            # Use "-" to start from beginning, but limit count to avoid reading too much
+            fallback_results = self._cache.xrange(stream_name, "-", "+", self.MAX_EVENT_COUNT)
+            if fallback_results:
+                logger.info(
+                    f"Found {len(fallback_results)} recent event(s) in fallback read from stream: {stream_name}"
+                )
+                results = fallback_results
+            else:
+                logger.debug(f"No events found in fallback read from stream: {stream_name}")
+        
         # Decode bytes to strings, decode_responses is not supported at RedisCache and RedisSentinelCache  # noqa: E501
         if isinstance(self._cache, (RedisSentinelCacheBackend, RedisCacheBackend)):
             decoded_results = [

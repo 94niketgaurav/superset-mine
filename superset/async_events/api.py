@@ -22,7 +22,7 @@ from flask_appbuilder.api import safe
 from flask_appbuilder.security.decorators import permission_name, protect
 
 from superset.async_events.async_query_manager import AsyncQueryTokenException
-from superset.extensions import async_query_manager, event_logger
+from superset.extensions import async_query_manager, async_query_manager_factory, event_logger
 from superset.views.base_api import BaseSupersetApi, statsd_metrics
 
 logger = logging.getLogger(__name__)
@@ -88,6 +88,20 @@ class AsyncEventsRestApi(BaseSupersetApi):
             500:
               $ref: '#/components/responses/500'
         """
+        # CRITICAL: Check if async_query_manager is initialized
+        # It's only initialized when GLOBAL_ASYNC_QUERIES feature flag is enabled
+        # async_query_manager is a LocalProxy that wraps async_query_manager_factory.instance
+        # Check the factory's underlying _async_query_manager directly
+        if async_query_manager_factory._async_query_manager is None:
+            logger.warning(
+                "⚠️ Async events API called but async_query_manager is not initialized. "
+                "GLOBAL_ASYNC_QUERIES feature flag may be disabled."
+            )
+            return self.response(
+                503,
+                message="Async queries are not enabled. Please enable GLOBAL_ASYNC_QUERIES feature flag.",
+            )
+        
         try:
             async_channel_id = async_query_manager.parse_channel_id_from_request(
                 request
@@ -97,5 +111,17 @@ class AsyncEventsRestApi(BaseSupersetApi):
 
         except AsyncQueryTokenException:
             return self.response_401()
+        except AttributeError as e:
+            # Handle case where async_query_manager is None or methods are not available
+            logger.error(
+                f"❌ AsyncQueryManager method not available: {e}. "
+                "This may indicate async_query_manager was not properly initialized. "
+                "GLOBAL_ASYNC_QUERIES feature flag may be disabled.",
+                exc_info=True
+            )
+            return self.response(
+                503,
+                message="Async queries are not enabled. Please enable GLOBAL_ASYNC_QUERIES feature flag.",
+            )
 
         return self.response(200, result=events)

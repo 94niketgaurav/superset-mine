@@ -398,6 +398,7 @@ COPY --from=superset-node /app/superset/translations superset/translations
 # Copy WebSocket server files from build stage
 # Copy the built dist, package files, node_modules, and tsconfig.json (for runtime rebuilds if needed)
 COPY --from=websocket-build /app/superset-websocket/dist ./superset-websocket/dist
+COPY --from=websocket-build /app/superset-websocket/src ./superset-websocket/src
 COPY --from=websocket-build /app/superset-websocket/package*.json ./superset-websocket/
 COPY --from=websocket-build /app/superset-websocket/node_modules ./superset-websocket/node_modules
 COPY --from=websocket-build /app/superset-websocket/tsconfig.json ./superset-websocket/tsconfig.json

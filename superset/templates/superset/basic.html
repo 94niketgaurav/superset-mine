@@ -124,14 +124,26 @@
       "tail_js_custom_extra.html" %} {% endblock %}
 
       <!-- Handle deferred stylesheets -->
+      <!-- Convert preload links to stylesheets immediately to avoid browser warnings -->
       <script nonce="{{ macros.get_nonce() }}">
-        document.addEventListener('DOMContentLoaded', function() {
+        (function() {
+          // Convert preload links immediately (don't wait for DOMContentLoaded)
+          // This prevents browser warnings about preloaded resources not being used
           var preloadLinks = document.querySelectorAll('link[rel="preload"][as="style"]');
-
           preloadLinks.forEach(function(link) {
             link.rel = 'stylesheet';
           });
-        });
+          
+          // Also handle case where script runs before links are in DOM
+          if (preloadLinks.length === 0) {
+            document.addEventListener('DOMContentLoaded', function() {
+              var deferredLinks = document.querySelectorAll('link[rel="preload"][as="style"]');
+              deferredLinks.forEach(function(link) {
+                link.rel = 'stylesheet';
+              });
+            });
+          }
+        })();
       </script>
     </body>
   </html>

@@ -264,6 +264,7 @@ class ChartDataRestApi(ChartRestApi):
             json_body.get("form_data", {}).get("slice_id")
             or json_body.get("slice_id")
         )
+        force_refresh = json_body.get("form_data", {}).get("force", False) or json_body.get("force", False)
 
         logger.info(
             f"📊 [Chart API] Chart data request received: "
@@ -272,9 +273,35 @@ class ChartDataRestApi(ChartRestApi):
             f"async_enabled={async_enabled}, "
             f"result_format={query_context.result_format}, "
             f"result_type={query_context.result_type}, "
-            f"force={json_body.get('form_data', {}).get('force', False)}"
+            f"force={force_refresh}"
         )
 
+        # CRITICAL: Check cache FIRST before deciding on async/sync
+        # If cache exists and force=false, return cached data synchronously (fast path)
+        # Only use async if cache doesn't exist OR force=true
+        if not force_refresh:
+            try:
+                result = command.run(force_cached=True)
+                if result is not None:
+                    logger.info(
+                        f"✅ [Chart API] Returning cached data synchronously "
+                        f"for chart_id={chart_id} (cache hit)"
+                    )
+                    return self._send_chart_response(result)
+            except ChartDataCacheLoadError:
+                # Cache miss - will proceed to async/sync execution below
+                logger.debug(
+                    f"💾 [Chart API] Cache miss for chart_id={chart_id}, "
+                    f"proceeding to query execution"
+                )
+            except Exception as cache_ex:
+                # Log cache check error but continue to query execution
+                logger.warning(
+                    f"⚠️  [Chart API] Error checking cache for chart_id={chart_id}: {cache_ex}. "
+                    f"Proceeding to query execution."
+                )
+
+        # Cache miss or force refresh - decide between async and sync execution
         if (
             async_enabled
             and query_context.result_format == ChartDataResultFormat.JSON
@@ -282,7 +309,7 @@ class ChartDataRestApi(ChartRestApi):
         ):
             logger.info(
                 f"🚀 [Chart API] Using async query execution "
-                f"for chart_id={chart_id}"
+                f"for chart_id={chart_id} (cache miss or force refresh)"
             )
             try:
                 return self._run_async(json_body, command)
@@ -376,13 +403,11 @@ class ChartDataRestApi(ChartRestApi):
     ) -> Response:
         """
         Execute command as an async query.
+        
+        NOTE: Cache check is now done BEFORE calling this method in data().
+        This method is only called when cache doesn't exist or force=true.
         """
-        # First, look for the chart query results in the cache.
-        with contextlib.suppress(ChartDataCacheLoadError):
-            result = command.run(force_cached=True)
-            if result is not None:
-                return self._send_chart_response(result)
-        # Otherwise, kick off a background job to run the chart query.
+        # Kick off a background job to run the chart query.
         # Clients will either poll or be notified of query completion,
         # at which point they will call the /data/<cache_key> endpoint
         # to retrieve the results.

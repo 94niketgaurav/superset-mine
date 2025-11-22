@@ -1151,7 +1151,37 @@ class ExploreMixin:  # pylint: disable=too-many-public-methods
             metric_column = metric.get("column") or {}
             column_name = cast(str, metric_column.get("column_name"))
             sqla_column = sa.column(column_name)
-            sqla_metric = self.sqla_aggregations[metric["aggregate"]](sqla_column)
+
+            # CRITICAL: Handle JSONB columns for PostgreSQL
+            # PostgreSQL cannot directly apply numeric aggregations
+            # (SUM, AVG) to JSONB columns. We need to cast JSONB to numeric first
+            aggregate_name = metric["aggregate"]
+            numeric_aggregations = {"SUM", "AVG", "MIN", "MAX"}
+
+            if aggregate_name in numeric_aggregations:
+                # Check if column is JSONB type (for PostgreSQL)
+                column_obj = columns_by_name.get(column_name)
+                if column_obj and column_obj.type:
+                    column_type = str(column_obj.type).upper()
+                    # Check for JSONB (PostgreSQL) or JSON types that need casting
+                    is_jsonb = (
+                        "JSONB" in column_type
+                        or (
+                            "JSON" in column_type
+                            and self.database.backend in ("postgresql", "postgres")
+                        )
+                    )
+                    if is_jsonb:
+                        # Cast JSONB to numeric before applying aggregation
+                        # PostgreSQL will handle the cast if JSONB contains numeric
+                        # values. Use PostgreSQL-specific cast: column::NUMERIC
+                        sqla_column = literal_column(f"{column_name}::NUMERIC")
+                        logger.debug(
+                            f"⚠️ Casting JSONB column '{column_name}' to NUMERIC "
+                            f"for {aggregate_name} aggregation"
+                        )
+
+            sqla_metric = self.sqla_aggregations[aggregate_name](sqla_column)
         elif expression_type == utils.AdhocMetricExpressionType.SQL:
             expression = self._process_sql_expression(
                 expression=metric["sqlExpression"],

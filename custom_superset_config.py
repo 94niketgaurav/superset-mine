@@ -15,31 +15,39 @@ if not logging.getLogger().handlers:
 
 # Flask app initialization hook for request logging
 def FLASK_APP_MUTATOR(app):
-    """Mutator function to add request logging and URL fixing"""
+    """
+    Mutator function to add request logging and URL fixing.
+    
+    CRITICAL: This function ensures:
+    1. ProxyFix is configured correctly (via PROXY_FIX_CONFIG)
+    2. Flask uses request domain instead of hardcoded domain (SERVER_NAME = None)
+    3. Redirects preserve original request domain (fix_redirects_preserve_insights)
+    """
     
     # DEBUG: Log registered routes after Flask-AppBuilder initialization
-    # This helps diagnose route registration issues in production
-    @app.before_request
-    def log_registered_routes_once():
-        """Log registered routes once on first request (for debugging)"""
-        if not hasattr(app, '_routes_logged'):
-            import logging
-            logger = logging.getLogger(__name__)
-            try:
-                routes = []
-                for rule in app.url_map.iter_rules():
-                    routes.append(f"{rule.rule} -> {rule.endpoint}")
-                logger.info(f"📋 Registered Flask routes ({len(routes)} total):")
-                # Log routes matching /superset or /welcome
-                relevant_routes = [r for r in routes if '/superset' in r or '/welcome' in r or '/explore' in r]
-                if relevant_routes:
-                    for route in relevant_routes[:20]:  # Limit to first 20
-                        logger.info(f"   {route}")
-                else:
-                    logger.warning("⚠️  No routes found matching /superset, /welcome, or /explore")
-                app._routes_logged = True
-            except Exception as e:
-                logger.warning(f"⚠️  Could not log routes: {e}")
+    # DISABLED: Removed verbose route logging to reduce log noise
+    # Uncomment below if route debugging is needed
+    # @app.before_request
+    # def log_registered_routes_once():
+    #     """Log registered routes once on first request (for debugging)"""
+    #     if not hasattr(app, '_routes_logged'):
+    #         import logging
+    #         logger = logging.getLogger(__name__)
+    #         try:
+    #             routes = []
+    #             for rule in app.url_map.iter_rules():
+    #                 routes.append(f"{rule.rule} -> {rule.endpoint}")
+    #             logger.info(f"📋 Registered Flask routes ({len(routes)} total):")
+    #             # Log routes matching /superset or /welcome
+    #             relevant_routes = [r for r in routes if '/superset' in r or '/welcome' in r or '/explore' in r]
+    #             if relevant_routes:
+    #                 for route in relevant_routes[:20]:  # Limit to first 20
+    #                     logger.info(f"   {route}")
+    #             else:
+    #                 logger.warning("⚠️  No routes found matching /superset, /welcome, or /explore")
+    #             app._routes_logged = True
+    #         except Exception as e:
+    #             logger.warning(f"⚠️  Could not log routes: {e}")
     
     # Rate limiting is disabled (RATELIMIT_ENABLED = False)
     # This prevents NOSCRIPT errors with KVRocks which doesn't support Lua scripts
@@ -96,54 +104,163 @@ def FLASK_APP_MUTATOR(app):
             has_insights = '/insights' in full_url or script_root == '/insights'
             
             if not has_insights:
-                # Use print for immediate visibility in console
-                print(f"\n{'='*80}")
-                print(f"❌ INCOMING API REQUEST MISSING /insights PREFIX")
-                print(f"   Method: {method}")
-                print(f"   Path: {path}")
-                print(f"   Script Root: {script_root}")
-                print(f"   Full URL: {full_url}")
-                print(f"   Referer: {request.referrer or 'N/A'}")
-                print(f"{'='*80}\n")
-                # Also log via logging system
+                # Log missing /insights prefix - use logging instead of print for better control
                 logging.warning(
                     f"❌ INCOMING API REQUEST MISSING /insights PREFIX: "
-                    f"{method} {path} (Full URL: {full_url})"
+                    f"{method} {path} (Full URL: {full_url}, Script Root: {script_root}, Referer: {request.referrer or 'N/A'})"
                 )
             # Don't log successful API calls to reduce noise - they're working correctly
         # Skip logging health endpoint and static files (too noisy)
         elif not path.endswith('/health') and not path.startswith('/static/') and logging.getLogger().isEnabledFor(logging.DEBUG):
             logging.debug(f"Request: {method} {path}")
-
+    
     @app.after_request
     def fix_redirects_preserve_insights(response):
-        """Ensure ALL redirects preserve /insights prefix"""
+        """
+        Ensure ALL redirects preserve /insights prefix AND original request domain.
+        This prevents domain changes (e.g., test7.okjeeves.tech → insights.okjeeves.tech)
+        """
+        from flask import request
+        
+        # CRITICAL: OPTIONS requests (CORS preflight) must NOT be modified
+        # Browsers don't allow redirects on preflight requests
+        if request.method == 'OPTIONS':
+            return response
         
         if response.status_code in [301, 302, 303, 307, 308]:
             location = response.headers.get("Location", "")
             original_location = location
             
+            # Get original request domain to preserve it in redirects
+            # Priority: X-Forwarded-Host > Host header > request.host
+            original_host = (
+                request.headers.get("X-Forwarded-Host") or 
+                request.headers.get("Host") or 
+                request.host or
+                ""
+            )
+            original_scheme = (
+                request.headers.get("X-Forwarded-Proto") or 
+                request.headers.get("X-Forwarded-Scheme") or 
+                request.scheme or 
+                ("https" if request.is_secure else "http")
+            )
+            
+            # Extract domain from host (remove port if present)
+            original_domain = original_host.split(":")[0] if original_host else None
+            
+            # Get allowed domains from config (fallback to module-level variable if not in config)
+            allowed_domains = app.config.get("SUPERSET_WEBSERVER_DOMAINS", None)
+            if allowed_domains is None:
+                # Fallback: try to get from module-level variable
+                import sys
+                config_module = sys.modules.get(__name__)
+                if config_module and hasattr(config_module, "SUPERSET_WEBSERVER_DOMAINS"):
+                    allowed_domains = getattr(config_module, "SUPERSET_WEBSERVER_DOMAINS", set())
+                else:
+                    allowed_domains = set()
+            
             # Fix double /static/static/ in redirect URLs FIRST (before other fixes)
             if "/static/static/" in location:
                 location = location.replace("/static/static/", "/static/")
                 response.headers["Location"] = location
-                print(f"🔧 Fixed double static in redirect: {original_location} → {location}")
+                logging.debug(f"🔧 Fixed double static in redirect: {original_location} → {location}")
+            
+            # CRITICAL: Fix domain changes in full URLs
+            # If redirect contains a full URL with a different domain, replace with original request domain
+            if location.startswith("http://") or location.startswith("https://"):
+                try:
+                    from urllib.parse import urlparse, urlunparse
+                    parsed = urlparse(location)
+                    redirect_domain = parsed.netloc.split(":")[0]  # Remove port if present
+                    
+                    # Check if redirect domain is different from original domain
+                    # and if it's one of the allowed domains (okjeeves.tech subdomain)
+                    if redirect_domain != original_domain and original_domain:
+                        # Check if both domains are under allowed domains (e.g., okjeeves.tech)
+                        redirect_is_allowed = any(
+                            redirect_domain.endswith(f".{domain}") or redirect_domain == domain 
+                            for domain in allowed_domains
+                        ) if allowed_domains else False
+                        original_is_allowed = any(
+                            original_domain.endswith(f".{domain}") or original_domain == domain 
+                            for domain in allowed_domains
+                        ) if allowed_domains else False
+                        
+                        # Only replace if both domains are under allowed domains (same parent domain)
+                        # This ensures we only fix domain changes within the same domain family
+                        if allowed_domains and redirect_is_allowed and original_is_allowed:
+                            # Reconstruct URL with original domain
+                            new_netloc = original_domain
+                            if ":" in parsed.netloc:
+                                # Preserve port from redirect URL if present
+                                port = parsed.netloc.split(":")[1]
+                                new_netloc = f"{original_domain}:{port}"
+                            
+                            # Use original scheme
+                            new_scheme = original_scheme
+                            
+                            # Reconstruct the URL
+                            location = urlunparse((
+                                new_scheme,
+                                new_netloc,
+                                parsed.path,
+                                parsed.params,
+                                parsed.query,
+                                parsed.fragment
+                            ))
+                            logging.warning(f"🔧 Fixed domain in redirect: {original_location} → {location} (preserved original domain: {original_domain})")
+                except Exception as e:
+                    logging.warning(f"⚠️ Could not fix domain in redirect URL: {e}", exc_info=True)
+            
+            # CRITICAL: Check if location is a malformed URL (full URL embedded in path)
+            # Pattern: /path/to/page/https//domain.com/path
+            if "/https//" in location or "/http//" in location or "/https://" in location or "/http://" in location:
+                logging.error(f"❌ [fix_redirects_preserve_insights] DETECTED MALFORMED Location header: {location}")
+                logging.error(f"    Original request: {request.method} {request.path}")
+                logging.error(f"    Request URL: {request.url}")
+                logging.error(f"    Referer: {request.referrer}")
+                logging.error(f"    Full request headers: {dict(request.headers)}")
+                # Extract the correct path from the malformed URL
+                import re
+                patterns = [
+                    r'/https://[^/]+(/insights/[^?]*?)(?:\?|$)',
+                    r'/http://[^/]+(/insights/[^?]*?)(?:\?|$)',
+                    r'/https//[^/]+(/insights/[^?]*?)(?:\?|$)',
+                    r'/http//[^/]+(/insights/[^?]*?)(?:\?|$)',
+                ]
+                fixed_path = None
+                for pattern in patterns:
+                    match = re.search(pattern, location)
+                    if match:
+                        fixed_path = match.group(1)
+                        logging.error(f"    Extracted path: {fixed_path}")
+                        break
+                if fixed_path:
+                    location = fixed_path
+                    response.headers["Location"] = location
+                    logging.error(f"    Fixed malformed Location: {original_location} → {location}")
+                else:
+                    logging.error(f"    Could not fix malformed Location header!")
             
             # Fix relative URLs that are missing /insights
             if location.startswith("/") and not location.startswith("/insights"):
                 # Add /insights prefix
                 location = "/insights" + location
                 response.headers["Location"] = location
-                print(f"🔧 Fixed redirect: {original_location} → {location}")
+                logging.warning(f"🔧 Fixed redirect: {original_location} → {location}")
             
             # Fix double prefix
             if "/insights/insights/" in location:
                 location = location.replace("/insights/insights/", "/insights/")
                 response.headers["Location"] = location
-                print(f"🔧 Fixed double prefix: {original_location} → {location}")
+                logging.warning(f"🔧 Fixed double prefix: {original_location} → {location}")
             
-            # Log the final URL
-            print(f"📍 Redirect: {response.status_code} → {location}")
+            # Update the Location header with the fixed URL
+            response.headers["Location"] = location
+            
+            # Log the final URL at debug level (too verbose for INFO)
+            logging.warning(f"📍 Redirect: {response.status_code} → {location}")
         
         # Fix static file URLs in HTML response content
         # This handles cases where Flask-AppBuilder generates static URLs incorrectly
@@ -180,10 +297,10 @@ def FLASK_APP_MUTATOR(app):
                 
                 if content != original_content:
                     response.set_data(content)
-                    print(f"🔧 Fixed static URLs in HTML response (double static and missing /insights)")
+                    logging.warning(f"🔧 Fixed static URLs in HTML response (double static and missing /insights)")
             except Exception as e:
                 # Don't fail if we can't fix the content
-                print(f"⚠️  Could not fix HTML content: {e}")
+                logging.warning(f"⚠️  Could not fix HTML content: {e}", exc_info=True)
         
         return response
     
@@ -276,6 +393,221 @@ def FLASK_APP_MUTATOR(app):
         logging.error(f"❌ Failed to override DatasetRestApi.get(): {e}", exc_info=True)
         # Don't fail app startup if override fails
     
+    # CRITICAL: Override sync_role_definitions to:
+    # 1. Remove all permissions from Public role (ensures anonymous users cannot access dashboards/charts)
+    # 2. Add drill-to-detail permissions to Gamma role (for guest users in embedded dashboards)
+    try:
+        from superset import security_manager
+        from superset.extensions import db
+        
+        def add_drill_permissions_to_gamma_role():
+            """
+            CRITICAL: Dedicated function to add drill-to-detail permissions to Gamma role.
+            This function:
+            1. Creates permissions if they don't exist
+            2. Finds or creates Gamma role
+            3. Adds permissions to Gamma role
+            4. Commits to database
+            
+            Required permissions for drill-to-detail:
+            - can_drill on Dashboard
+            - can_samples on Datasource
+            """
+            try:
+                # Find or create Gamma role
+                gamma_role = security_manager.find_role("Gamma")
+                if not gamma_role:
+                    logging.error("❌ Gamma role not found! Cannot add drill permissions.")
+                    return False
+                
+                # Ensure permissions exist - create them if they don't
+                # Permission 1: can_drill on Dashboard
+                can_drill_pvm = security_manager.find_permission_view_menu("can_drill", "Dashboard")
+                if not can_drill_pvm:
+                    # Create the permission if it doesn't exist
+                    try:
+                        can_drill_pvm = security_manager.add_permission_view_menu("can_drill", "Dashboard")
+                        db.session.commit()
+                        logging.info("✅ Created permission: can_drill on Dashboard")
+                    except Exception as e:
+                        logging.warning(f"⚠️ Could not create can_drill permission: {e}", exc_info=True)
+                        # Try to find it again in case it was created by another process
+                        can_drill_pvm = security_manager.find_permission_view_menu("can_drill", "Dashboard")
+                
+                # Permission 2: can_samples on Datasource
+                can_samples_pvm = security_manager.find_permission_view_menu("can_samples", "Datasource")
+                if not can_samples_pvm:
+                    # Create the permission if it doesn't exist
+                    try:
+                        can_samples_pvm = security_manager.add_permission_view_menu("can_samples", "Datasource")
+                        db.session.commit()
+                        logging.info("✅ Created permission: can_samples on Datasource")
+                    except Exception as e:
+                        logging.warning(f"⚠️ Could not create can_samples permission: {e}", exc_info=True)
+                        # Try to find it again in case it was created by another process
+                        can_samples_pvm = security_manager.find_permission_view_menu("can_samples", "Datasource")
+                
+                # Refresh Gamma role to get latest permissions
+                db.session.refresh(gamma_role)
+                
+                # Add permissions to Gamma role if not already present
+                permissions_added = []
+                
+                if can_drill_pvm:
+                    # Check if permission is already in role
+                    if can_drill_pvm not in gamma_role.permissions:
+                        gamma_role.permissions.append(can_drill_pvm)
+                        permissions_added.append("can_drill on Dashboard")
+                        # Only log when actually adding permissions, not when already present
+                        # logging.info("✅ Adding can_drill on Dashboard to Gamma role")
+                    # else:
+                    #     logging.debug("✅ Gamma role already has can_drill on Dashboard")
+                else:
+                    logging.warning("⚠️ can_drill on Dashboard permission not found, skipping")
+                
+                if can_samples_pvm:
+                    # Check if permission is already in role
+                    if can_samples_pvm not in gamma_role.permissions:
+                        gamma_role.permissions.append(can_samples_pvm)
+                        permissions_added.append("can_samples on Datasource")
+                        # Only log when actually adding permissions, not when already present
+                        # logging.info("✅ Adding can_samples on Datasource to Gamma role")
+                    # else:
+                    #     logging.debug("✅ Gamma role already has can_samples on Datasource")
+                else:
+                    logging.warning("⚠️ can_samples on Datasource permission not found, skipping")
+                
+                # Commit changes if any permissions were added
+                if permissions_added:
+                    db.session.commit()
+                    logging.info(f"✅ Successfully added drill-to-detail permissions to Gamma role: {', '.join(permissions_added)}")
+                    return True
+                else:
+                    # Verify permissions are actually in the role
+                    db.session.refresh(gamma_role)
+                    has_can_drill = can_drill_pvm and can_drill_pvm in gamma_role.permissions
+                    has_can_samples = can_samples_pvm and can_samples_pvm in gamma_role.permissions
+                    
+                    if has_can_drill and has_can_samples:
+                        # Permissions already present - no need to log
+                        # logging.info("✅ Gamma role already has all required drill-to-detail permissions")
+                        return True
+                    else:
+                        logging.warning(
+                            f"⚠️ Gamma role missing drill permissions: "
+                            f"can_drill={has_can_drill}, can_samples={has_can_samples}"
+                        )
+                        return False
+                        
+            except Exception as e:
+                logging.error(f"❌ Error adding drill permissions to Gamma role: {e}", exc_info=True)
+                db.session.rollback()
+                return False
+        
+        # Store original method
+        original_sync_role_definitions = security_manager.sync_role_definitions
+        
+        def sync_role_definitions_without_public_perms():
+            """Override sync_role_definitions to remove Public role permissions and add drill permissions to Gamma"""
+            # Call original method first to set up default roles
+            original_sync_role_definitions()
+            
+            with app.app_context():
+                # 1. Remove all permissions from Public role
+                public_role = security_manager.get_public_role()
+                if public_role:
+                    # Remove all permissions from Public role
+                    public_role.permissions = []
+                    db.session.commit()
+                    logging.info("✅ Removed all permissions from Public role (anonymous users cannot access dashboards/charts)")
+                
+                # 2. Add drill-to-detail permissions to Gamma role (for guest users)
+                # Use dedicated function to ensure permissions are properly added
+                add_drill_permissions_to_gamma_role()
+        
+        # Replace the method
+        security_manager.sync_role_definitions = sync_role_definitions_without_public_perms
+        logging.info("✅ Overrode sync_role_definitions to remove Public role permissions and add drill permissions to Gamma")
+        
+        # CRITICAL: Also call add_drill_permissions_to_gamma_role immediately after app initialization
+        # This ensures permissions are added even if sync_role_definitions is called elsewhere
+        try:
+            with app.app_context():
+                add_drill_permissions_to_gamma_role()
+        except Exception as e:
+            logging.warning(f"⚠️ Could not add drill permissions to Gamma during app initialization: {e}", exc_info=True)
+            # Don't fail app startup - permissions will be added on next sync_role_definitions call
+        
+        # Add before_request hooks to ensure roles stay in correct state
+        # This is a safety measure in case permissions are modified elsewhere
+        
+        # Track if cleanup has been done to avoid running on every request
+        if not hasattr(app, '_role_cleanup_done'):
+            app._role_cleanup_done = False
+        
+        @app.before_request
+        def ensure_role_permissions_on_startup():
+            """
+            Ensure Public role has no permissions and Gamma role has drill permissions.
+            Runs once on first request to verify and fix role permissions.
+            """
+            if not getattr(app, '_role_cleanup_done', False):
+                try:
+                    with app.app_context():
+                        # 1. Ensure Public role has no permissions
+                        public_role = security_manager.get_public_role()
+                        if public_role:
+                            # Remove all permissions from Public role
+                            if public_role.permissions:
+                                public_role.permissions = []
+                                db.session.commit()
+                                logging.info("✅ Cleaned up Public role permissions on startup (removed from DB)")
+                            else:
+                                # Double-check: ensure no permissions exist in DB
+                                # Refresh the role from DB to ensure we have latest state
+                                db.session.refresh(public_role)
+                                if public_role.permissions:
+                                    # If permissions still exist, remove them
+                                    public_role.permissions = []
+                                    db.session.commit()
+                                    logging.info("✅ Removed Public role permissions from DB (second check)")
+                                else:
+                                    logging.debug("✅ Public role already has no permissions in DB")
+                        
+                        # 2. Ensure Gamma role has drill-to-detail permissions
+                        # Use dedicated function to add permissions if missing
+                        gamma_role = security_manager.find_role("Gamma")
+                        if gamma_role:
+                            db.session.refresh(gamma_role)
+                            can_drill_pvm = security_manager.find_permission_view_menu("can_drill", "Dashboard")
+                            can_samples_pvm = security_manager.find_permission_view_menu("can_samples", "Datasource")
+                            
+                            has_can_drill = can_drill_pvm and can_drill_pvm in gamma_role.permissions
+                            has_can_samples = can_samples_pvm and can_samples_pvm in gamma_role.permissions
+                            
+                            if not has_can_drill or not has_can_samples:
+                                logging.warning(
+                                    f"⚠️ Gamma role missing drill permissions on startup: "
+                                    f"can_drill={has_can_drill}, can_samples={has_can_samples}. "
+                                    f"Adding missing permissions..."
+                                )
+                                add_drill_permissions_to_gamma_role()
+                            else:
+                                # Permissions already present - no need to log
+                                # logging.debug("✅ Gamma role already has all required drill-to-detail permissions")
+                                pass
+                        else:
+                            logging.warning("⚠️ Gamma role not found during startup check")
+                    
+                    app._role_cleanup_done = True
+                except Exception as e:
+                    logging.warning(f"⚠️ Could not ensure role permissions on startup: {e}", exc_info=True)
+                    # Don't fail the request if cleanup fails
+        
+    except Exception as e:
+        logging.error(f"❌ Failed to override sync_role_definitions: {e}", exc_info=True)
+        # Don't fail app startup if override fails
+    
     return app
 
 # Flask needs to know it's under /insights for proper URL generation
@@ -290,7 +622,25 @@ STATIC_ASSETS_PREFIX = "/insights"  # Must include /insights for template URL ge
 APP_ICON = "/insights/static/assets/images/superset-logo-horiz.png"
 
 WTF_CSRF_TIME_LIMIT = None
-ENABLE_PROXY_FIX= True
+
+# Make Superset always respect reverse proxy headers
+# This ensures Flask uses the correct host, protocol, port, and prefix from proxy headers
+# (X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Port, X-Forwarded-Prefix)
+# CRITICAL: This prevents Flask from generating redirects with wrong domains (e.g., insights.okjeeves.tech)
+# Instead, Flask will use the domain from X-Forwarded-Host header (e.g., test7.okjeeves.tech)
+ENABLE_PROXY_FIX = os.getenv("ENABLE_PROXY_FIX", "true").lower() == "true"
+
+# PROXY_FIX_CONFIG: Configure how many proxy layers to trust
+# Default values are safe for single reverse proxy (Cloudflare, nginx, etc.)
+# Can be overridden via environment variables for multi-proxy setups
+PROXY_FIX_CONFIG = {
+    "x_host": int(os.getenv("PROXY_FIX_X_HOST", "1")),      # Trust X-Forwarded-Host header (1 = trust 1 proxy)
+    "x_proto": int(os.getenv("PROXY_FIX_X_PROTO", "1")),     # Trust X-Forwarded-Proto header (1 = trust 1 proxy)
+    "x_port": int(os.getenv("PROXY_FIX_X_PORT", "1")),       # Trust X-Forwarded-Port header (1 = trust 1 proxy)
+    "x_prefix": int(os.getenv("PROXY_FIX_X_PREFIX", "1")),   # Trust X-Forwarded-Prefix header (1 = trust 1 proxy)
+    "x_for": int(os.getenv("PROXY_FIX_X_FOR", "1")),         # Trust X-Forwarded-For header (1 = trust 1 proxy)
+}
+
 SUPERSET_SECRET_KEY=os.getenv("SUPERSET_SECRET_KEY")
 PRODUCTION_SECRET_KEY=os.getenv("PRODUCTION_SECRET_KEY")
 ASYNC_QUERY_JWT_SECRET=PRODUCTION_SECRET_KEY
@@ -348,7 +698,10 @@ SUPERSET_WEBSERVER_PORT = 8088
 SUPERSET_WEBSERVER_PROTOCOL = "http"
 
 # Force Flask to be aware of the URL prefix for all URL generation
-SEND_FILE_MAX_AGE_DEFAULT = 0  # Disable caching for development
+# CRITICAL: Enable aggressive caching for static assets (1 year = 31536000 seconds)
+# Static assets have content hashes in filenames, so they can be cached forever
+# This dramatically improves page load times
+SEND_FILE_MAX_AGE_DEFAULT = 31536000  # 1 year cache for static assets
 URL_SCHEME = "http"
 
 # ========================
@@ -785,6 +1138,12 @@ FEATURE_FLAGS = {
 GLOBAL_ASYNC_QUERIES_TRANSPORT = os.getenv("GLOBAL_ASYNC_QUERIES_TRANSPORT", "ws")  # Use WebSocket for real-time updates
 GLOBAL_ASYNC_QUERIES_POLLING_DELAY = int(os.getenv("GLOBAL_ASYNC_QUERIES_POLLING_DELAY", "500"))  # 500ms polling delay if using polling
 
+# Async query timeout configuration (in milliseconds for frontend)
+# Overall timeout for async queries (default: 1 minute)
+GLOBAL_ASYNC_QUERIES_TIMEOUT_MS = int(os.getenv("GLOBAL_ASYNC_QUERIES_TIMEOUT_MS", "60000"))  # 60 seconds = 60000ms
+# Timeout to detect stuck queries - if no events received at all (default: 30 seconds)
+GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS = int(os.getenv("GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS", "30000"))  # 30 seconds = 30000ms
+
 # If WebSocket server is not available, the frontend will automatically fall back to polling
 # This is normal and expected if you haven't started the superset-websocket server
 
@@ -822,13 +1181,30 @@ else:
 # CORS for iframe embedding
 ENABLE_CORS = True
 # Use the working CORS configuration from your old setup
-ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:8088,http://localhost:9000,https://insights.314ecorp.tech").split(",")
+# Include all domains that need to access the API
+ALLOWED_ORIGINS_STR = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:8088,http://localhost:9000,https://insights.314ecorp.tech,https://okjeeves.tech,https://test7.okjeeves.tech,https://test8.okjeeves.tech,https://testinsights.314ecorp.tech"
+)
+ALLOWED_ORIGINS = [origin.strip() for origin in ALLOWED_ORIGINS_STR.split(",") if origin.strip()]
+
+# Flask-CORS origin configuration
+# Flask-CORS natively supports regex patterns in the origins list
+# It will automatically detect and match regex patterns
+# IMPORTANT: Include base domain explicitly AND regex pattern for subdomains
+# CRITICAL: Use a single regex pattern that matches both base domain and all subdomains
+CORS_ORIGINS = ALLOWED_ORIGINS + [
+    r"https?://([a-zA-Z0-9-]+\.)*okjeeves\.tech(:?\d+)?$",   # Match okjeeves.tech and ALL subdomains (*.okjeeves.tech)
+    r"https?://([a-zA-Z0-9-]+\.)*314ecorp\.tech(:?\d+)?$",   # Match 314ecorp.tech and ALL subdomains (*.314ecorp.tech)
+    r"http://localhost(:?\d+)?$",                             # Match localhost with optional port
+]
+
 CORS_OPTIONS = {
-    "allow_headers": "*",
+    "allow_headers": "*",  # Flask-CORS accepts "*" as string for all headers
     "expose_headers": "*", 
-    "origins": ALLOWED_ORIGINS,
+    "origins": CORS_ORIGINS,  # Use list with regex patterns - Flask-CORS supports this natively
     "supports_credentials": True,
-    "methods": ["GET", "POST", "OPTIONS", "PUT", "DELETE"],
+    "methods": ["GET", "POST", "OPTIONS", "PUT", "DELETE", "PATCH"],
     "max_age": 6000,
 }
 
@@ -1076,7 +1452,7 @@ if async_query_jwt_secret and len(async_query_jwt_secret) < 32:
     # This allows you to use your 20-character secret - it will be extended automatically
     original_length = len(async_query_jwt_secret)
     async_query_jwt_secret = extend_secret_to_32_bytes(async_query_jwt_secret)
-    print(f"🔐 Extended JWT secret from {original_length} to {len(async_query_jwt_secret)} bytes")
+    # logging.info(f"🔐 Extended JWT secret from {original_length} to {len(async_query_jwt_secret)} bytes")
 GLOBAL_ASYNC_QUERIES_JWT_SECRET = async_query_jwt_secret
 
 # JWT Cookie configuration for async queries
@@ -1171,6 +1547,14 @@ def bootstrap_overrides(bootstrap_data):
     bootstrap_data["conf"]["SUPERSET_WEBSERVER_TIMEOUT"] = 600
     bootstrap_data["conf"]["ENABLE_CORS"] = True
     
+    # CRITICAL: Do NOT send SUPERSET_WEBSERVER_DOMAINS to frontend
+    # This is only used for backend redirect domain preservation
+    # Sending it to frontend causes domain sharding issues where subdomains get lost
+    # The frontend should always use window.location.hostname directly
+    # If SUPERSET_WEBSERVER_DOMAINS is in bootstrap_data, remove it
+    if "SUPERSET_WEBSERVER_DOMAINS" in bootstrap_data["conf"]:
+        del bootstrap_data["conf"]["SUPERSET_WEBSERVER_DOMAINS"]
+    
     # WebSocket URL - CRITICAL: Dynamically set based on actual request domain
     # This handles multiple domains routing to the same backend (e.g., test7.okjeeves.tech, testinsights.314ecorp.tech)
     # The frontend reads GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL from bootstrap data
@@ -1197,7 +1581,8 @@ def bootstrap_overrides(bootstrap_data):
         # Determine protocol: wss for https, ws for http
         protocol = "wss" if request_scheme == "https" else "ws"
         
-        print(f"🌐 Detected request domain: {domain}, scheme: {request_scheme}, protocol: {protocol}")
+        # Debug log removed - uncomment for troubleshooting WebSocket URL detection
+        # print(f"🌐 Detected request domain: {domain}, scheme: {request_scheme}, protocol: {protocol}")
     
     # Fallback to environment variable if no request context
     if not domain:
@@ -1218,7 +1603,8 @@ def bootstrap_overrides(bootstrap_data):
         port = os.getenv("WEBSOCKET_PORT", "8080")
         ws_url = f"{protocol}://{domain}:{port}/insights"
         bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL"] = ws_url
-        print(f"🔧 Set WebSocket URL dynamically: {ws_url} (from request domain: {domain})")
+        # Debug log removed - uncomment for troubleshooting WebSocket URL configuration
+        # print(f"🔧 Set WebSocket URL dynamically: {ws_url} (from request domain: {domain})")
     elif "localhost" in ws_url or "127.0.0.1" in ws_url or not ws_url:
         # Fallback: use environment or default
         websocket_host = os.getenv("WEBSOCKET_HOST") or domain or "localhost"
@@ -1226,23 +1612,30 @@ def bootstrap_overrides(bootstrap_data):
         websocket_protocol = os.getenv("WEBSOCKET_PROTOCOL") or protocol
         ws_url = f"{websocket_protocol}://{websocket_host}:{websocket_port}/insights"
         bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL"] = ws_url
-        print(f"🔧 Set WebSocket URL (fallback): {ws_url}")
+        # Debug log removed - uncomment for troubleshooting WebSocket URL fallback
+        # print(f"🔧 Set WebSocket URL (fallback): {ws_url}")
     
-    # Debug: Log what we're setting (this becomes common.conf in final payload)
-    print("🔧 Bootstrap overrides applied (becomes bootstrapData.common.conf):")
-    print(f"   APPLICATION_ROOT: {bootstrap_data['conf'].get('APPLICATION_ROOT')}")
-    print(f"   SERVER_ROOT: {bootstrap_data['conf'].get('SERVER_ROOT')}")
-    print(f"   STATIC_ASSETS_BASE_URL: {bootstrap_data['conf'].get('STATIC_ASSETS_BASE_URL')}")
-    print(f"   GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL: {bootstrap_data['conf'].get('GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL')}")
+    # Add async query timeout configs to bootstrap data
+    bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_TIMEOUT_MS"] = GLOBAL_ASYNC_QUERIES_TIMEOUT_MS
+    bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS"] = GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS
+    
+    # Debug logs removed - uncomment for troubleshooting bootstrap configuration
+    # print("🔧 Bootstrap overrides applied (becomes bootstrapData.common.conf):")
+    # print(f"   APPLICATION_ROOT: {bootstrap_data['conf'].get('APPLICATION_ROOT')}")
+    # print(f"   SERVER_ROOT: {bootstrap_data['conf'].get('SERVER_ROOT')}")
+    # print(f"   STATIC_ASSETS_BASE_URL: {bootstrap_data['conf'].get('STATIC_ASSETS_BASE_URL')}")
+    # print(f"   GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL: {bootstrap_data['conf'].get('GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL')}")
+    # print(f"   GLOBAL_ASYNC_QUERIES_TIMEOUT_MS: {GLOBAL_ASYNC_QUERIES_TIMEOUT_MS}")
+    # print(f"   GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS: {GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS}")
     
     return bootstrap_data
 
 COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
 
 # Guest token configuration for iframe
-# Using Admin role for embedded to ensure all features work (including drill-to-detail)
-# Note: Gamma role can cause NoneType attribute errors in some cases
-GUEST_ROLE_NAME = "Admin"
+# Using Gamma role for embedded dashboards
+# Note: Gamma role has limited permissions but works for embedded dashboards
+GUEST_ROLE_NAME = "Gamma"
 GUEST_TOKEN_JWT_SECRET = SECRET_KEY
 GUEST_TOKEN_JWT_ALGO = "HS256"
 GUEST_TOKEN_HEADER_NAME = "X-GuestToken"
@@ -1267,7 +1660,9 @@ TALISMAN_CONFIG = {
 # Basic auth settings
 AUTH_USER_REGISTRATION = False
 AUTH_USER_REGISTRATION_ROLE = "Public"
-PUBLIC_ROLE_LIKE = "Admin"  # Must match GUEST_ROLE_NAME for embedded to work!
+PUBLIC_ROLE_LIKE = "Gamma"  # Copy Gamma permissions structure, but they will be removed by override
+# CRITICAL: The sync_role_definitions override will remove all permissions from Public role
+# This ensures anonymous users cannot access dashboards/charts without login
 
 # CSRF settings - Completely disable CSRF protection
 WTF_CSRF_ENABLED = False
@@ -1292,9 +1687,15 @@ FAB_ADD_SECURITY_PERMISSION_VIEW = False
 FAB_ADD_SECURITY_PERMISSION_VIEWS_VIEW = False 
 FAB_ADD_SECURITY_VIEW_MENU_VIEW = False
 
-# Critical Flask configuration to force URL prefix in all URL generation
-PREFERRED_URL_SCHEME = "http"
-SERVER_NAME = None  # Don't set server name to avoid absolute URL generation
+# Accept any domain under okjeeves.tech
+# This allows the app to work with multiple subdomains like test7.okjeeves.tech, insights.okjeeves.tech, etc.
+# NOTE: This is used for redirect domain preservation, NOT for domain sharding
+# Domain sharding is disabled by default, so the frontend will use window.location.hostname directly
+# CRITICAL: Use parent domain, not specific subdomain, to allow all subdomains
+SUPERSET_WEBSERVER_DOMAINS = {"okjeeves.tech"}
+
+PREFERRED_URL_SCHEME = os.getenv("PREFERRED_URL_SCHEME", "http")
+SERVER_NAME = None  # CRITICAL: None = use request domain, prevents hardcoded domain in redirects
 USE_X_SENDFILE = False
 
 FAB_STATIC_FOLDER = "../superset/static/appbuilder"
@@ -1322,6 +1723,11 @@ logging.getLogger("root").setLevel(logging.ERROR)  # This will hide the LocalPro
 # Suppress noisy logs
 logging.getLogger("werkzeug").setLevel(logging.WARNING)  # Reduce werkzeug INFO logs (health endpoint)
 logging.getLogger("superset.stats_logger").setLevel(logging.WARNING)  # Suppress stats_logger DEBUG logs
+
+# Suppress Flask-AppBuilder API route registration logs
+logging.getLogger("flask_appbuilder.api").setLevel(logging.WARNING)  # Suppress "Registering route" INFO logs
+logging.getLogger("flask_appbuilder.baseviews").setLevel(logging.WARNING)  # Suppress "Registering route" INFO logs
+logging.getLogger("flask_appbuilder.base").setLevel(logging.WARNING)  # Suppress "Registering class" INFO logs
 
 # Suppress parsedatetime DEBUG logs (date/time parsing library used for time range filters)
 # These logs are verbose and not useful for production
