@@ -248,19 +248,19 @@ def FLASK_APP_MUTATOR(app):
                 # Add /insights prefix
                 location = "/insights" + location
                 response.headers["Location"] = location
-                logging.warning(f"🔧 Fixed redirect: {original_location} → {location}")
+                logging.debug(f"🔧 Fixed redirect: {original_location} → {location}")
             
             # Fix double prefix
             if "/insights/insights/" in location:
                 location = location.replace("/insights/insights/", "/insights/")
                 response.headers["Location"] = location
-                logging.warning(f"🔧 Fixed double prefix: {original_location} → {location}")
+                logging.debug(f"🔧 Fixed double prefix: {original_location} → {location}")
             
             # Update the Location header with the fixed URL
             response.headers["Location"] = location
             
             # Log the final URL at debug level (too verbose for INFO)
-            logging.warning(f"📍 Redirect: {response.status_code} → {location}")
+            logging.debug(f"📍 Redirect: {response.status_code} → {location}")
         
         # Fix static file URLs in HTML response content
         # This handles cases where Flask-AppBuilder generates static URLs incorrectly
@@ -391,6 +391,250 @@ def FLASK_APP_MUTATOR(app):
         logging.info("✅ Overrode DatasetRestApi.get() to allow guest users to access dataset metadata")
     except Exception as e:
         logging.error(f"❌ Failed to override DatasetRestApi.get(): {e}", exc_info=True)
+        # Don't fail app startup if override fails
+    
+    # CRITICAL: Override security_manager.raise_for_access to allow guest users to access charts/datasources
+    # Guest users should be able to access resources specified in their guest token
+    try:
+        from superset import security_manager
+        from superset.exceptions import SupersetSecurityException
+        from flask import g
+        import functools
+        
+        # Store original method
+        original_raise_for_access = security_manager.raise_for_access
+        
+        @functools.wraps(original_raise_for_access)
+        def raise_for_access_with_guest_bypass(
+            self,
+            dashboard=None,
+            chart=None,
+            database=None,
+            datasource=None,
+            query=None,
+            query_context=None,
+            table=None,
+            viz=None,
+            sql=None,
+            catalog=None,
+            schema=None,
+            template_params=None,
+        ):
+            """
+            Override raise_for_access to bypass permission checks for guest users.
+            Guest users can access charts/datasources if they're in their guest token resources.
+            """
+            # Check if user is a guest user
+            is_guest = (
+                hasattr(g, 'user') and 
+                g.user and 
+                hasattr(g.user, 'is_guest_user') and 
+                g.user.is_guest_user
+            )
+            
+            if is_guest:
+                # For guest users, check if they have access via guest token resources
+                guest_token_resources = getattr(g.user, 'resources', [])
+                
+                # Check dashboard access (handled by original method's has_guest_access)
+                if dashboard:
+                   # so don't pass 'self' again - just pass keyword arguments
+                    return original_raise_for_access(
+                        dashboard=dashboard,
+                        chart=chart,
+                        database=database,
+                        datasource=datasource,
+                        query=query,
+                        query_context=query_context,
+                        table=table,
+                        viz=viz,
+                        sql=sql,
+                        catalog=catalog,
+                        schema=schema,
+                        template_params=template_params,
+                    )
+                
+                # For charts, check if chart is in guest token resources
+                if chart:
+                    chart_id = str(chart.id) if hasattr(chart, 'id') else None
+                    chart_uuid = getattr(chart, 'uuid', None)
+                    
+                    # Check if chart is directly in resources
+                    for resource in guest_token_resources:
+                        if resource.get('type') == 'chart':
+                            resource_id = str(resource.get('id', ''))
+                            if resource_id == chart_id or resource_id == chart_uuid:
+                                # Guest user has access to this chart - bypass permission check
+                                return
+                    
+                    # Check if chart is in a dashboard that guest has access to
+                    if hasattr(chart, 'dashboards') and chart.dashboards:
+                        for dashboard_obj in chart.dashboards:
+                            dashboard_id = str(dashboard_obj.id)
+                            dashboard_uuid = getattr(dashboard_obj, 'uuid', None)
+                            
+                            for resource in guest_token_resources:
+                                if resource.get('type') == 'dashboard':
+                                    resource_id = str(resource.get('id', ''))
+                                    if resource_id == dashboard_id or resource_id == dashboard_uuid:
+                                        # Guest user has access to dashboard containing this chart
+                                        return
+                    
+                    # Chart not accessible - let original method raise exception
+                    # CRITICAL: original_raise_for_access is already bound to security_manager,
+                    # so don't pass 'self' again - just pass keyword arguments
+                    return original_raise_for_access(
+                        dashboard=dashboard,
+                        chart=chart,
+                        database=database,
+                        datasource=datasource,
+                        query=query,
+                        query_context=query_context,
+                        table=table,
+                        viz=viz,
+                        sql=sql,
+                        catalog=catalog,
+                        schema=schema,
+                        template_params=template_params,
+                    )
+                
+                # For datasources, check if they're used in accessible charts
+                if datasource:
+                    datasource_id = str(datasource.id) if hasattr(datasource, 'id') else None
+                    
+                    # Get all accessible chart IDs from guest token
+                    accessible_chart_ids = []
+                    for resource in guest_token_resources:
+                        if resource.get('type') == 'chart':
+                            accessible_chart_ids.append(str(resource.get('id', '')))
+                        elif resource.get('type') == 'dashboard':
+                            # Get charts from dashboard
+                            dashboard_id = resource.get('id')
+                            try:
+                                from superset.models.slice import Slice
+                                from superset.extensions import db
+                                charts = db.session.query(Slice).join(
+                                    Slice.dashboards
+                                ).filter(
+                                    Slice.dashboards.any(id=int(dashboard_id)) if dashboard_id and str(dashboard_id).isdigit() else False
+                                ).all()
+                                accessible_chart_ids.extend([str(chart.id) for chart in charts])
+                            except Exception:
+                                pass
+                    
+                    # Check if datasource is used in any accessible chart
+                    if accessible_chart_ids and datasource_id:
+                        try:
+                            from superset.models.slice import Slice
+                            from superset.extensions import db
+                            chart_using_datasource = db.session.query(Slice).filter(
+                                Slice.datasource_id == int(datasource_id) if datasource_id and datasource_id.isdigit() else False,
+                                Slice.id.in_([int(cid) for cid in accessible_chart_ids if cid.isdigit()])
+                            ).first()
+                            
+                            if chart_using_datasource:
+                                # Datasource is used in an accessible chart - allow access
+                                return
+                        except Exception:
+                            pass
+                    
+                    # Datasource not accessible - let original method raise exception
+                    # CRITICAL: original_raise_for_access is already bound to security_manager,
+                    # so don't pass 'self' again - just pass keyword arguments
+                    return original_raise_for_access(
+                        dashboard=dashboard,
+                        chart=chart,
+                        database=database,
+                        datasource=datasource,
+                        query=query,
+                        query_context=query_context,
+                        table=table,
+                        viz=viz,
+                        sql=sql,
+                        catalog=catalog,
+                        schema=schema,
+                        template_params=template_params,
+                    )
+                
+                # For query_context, check if it's for an accessible chart/datasource
+                if query_context:
+                    # Extract chart/datasource from query_context and check access
+                    qc_datasource = getattr(query_context, '_qc_datasource', None)
+                    if qc_datasource:
+                        # Check datasource access (same logic as above)
+                        datasource_id = str(qc_datasource.id) if hasattr(qc_datasource, 'id') else None
+                        
+                        accessible_chart_ids = []
+                        for resource in guest_token_resources:
+                            if resource.get('type') == 'chart':
+                                accessible_chart_ids.append(str(resource.get('id', '')))
+                            elif resource.get('type') == 'dashboard':
+                                dashboard_id = resource.get('id')
+                                try:
+                                    from superset.models.slice import Slice
+                                    from superset.extensions import db
+                                    charts = db.session.query(Slice).join(
+                                        Slice.dashboards
+                                    ).filter(
+                                        Slice.dashboards.any(id=int(dashboard_id)) if dashboard_id and str(dashboard_id).isdigit() else False
+                                    ).all()
+                                    accessible_chart_ids.extend([str(chart.id) for chart in charts])
+                                except Exception:
+                                    pass
+                        
+                        if accessible_chart_ids and datasource_id:
+                            try:
+                                from superset.models.slice import Slice
+                                from superset.extensions import db
+                                chart_using_datasource = db.session.query(Slice).filter(
+                                    Slice.datasource_id == int(datasource_id) if datasource_id.isdigit() else False,
+                                    Slice.id.in_([int(cid) for cid in accessible_chart_ids if cid.isdigit()])
+                                ).first()
+                                
+                                if chart_using_datasource:
+                                    # Query context is for an accessible chart - allow access
+                                    return
+                            except Exception:
+                                pass
+                    
+                    # Query context not accessible - let original method raise exception
+                    return original_raise_for_access(
+                        dashboard=dashboard,
+                        chart=chart,
+                        database=database,
+                        datasource=datasource,
+                        query=query,
+                        query_context=query_context,
+                        table=table,
+                        viz=viz,
+                        sql=sql,
+                        catalog=catalog,
+                        schema=schema,
+                        template_params=template_params,
+                    )
+            
+            # Not a guest user or no special handling needed - use original method
+            return original_raise_for_access(
+                dashboard=dashboard,
+                chart=chart,
+                database=database,
+                datasource=datasource,
+                query=query,
+                query_context=query_context,
+                table=table,
+                viz=viz,
+                sql=sql,
+                catalog=catalog,
+                schema=schema,
+                template_params=template_params,
+            )
+        
+        # Replace the method
+        security_manager.raise_for_access = raise_for_access_with_guest_bypass.__get__(security_manager, security_manager.__class__)
+        logging.info("✅ Overrode security_manager.raise_for_access() to allow guest users to access charts/datasources from guest token")
+    
+    except Exception as e:
+        logging.error(f"❌ Failed to override security_manager.raise_for_access(): {e}", exc_info=True)
         # Don't fail app startup if override fails
     
     # CRITICAL: Override sync_role_definitions to:
@@ -550,21 +794,50 @@ def FLASK_APP_MUTATOR(app):
             """
             Ensure Public role has no permissions and Gamma role has drill permissions.
             Runs once on first request to verify and fix role permissions.
+            CRITICAL: This hook must not interfere with requests - all errors are caught and logged.
             """
+            # Skip for health checks, static files, and API endpoints to avoid unnecessary DB operations
+            # API endpoints like /api/v1/me/ don't need role permission checks on every request
+            # CRITICAL: This must be the FIRST thing we do - skip immediately for API endpoints
+            from flask import request
+            try:
+                # Get request path - Flask's request.path returns PATH_INFO (after DispatcherMiddleware strips /insights)
+                # So /insights/api/v1/me/ becomes /api/v1/me/ in Flask's request.path
+                request_path = request.path if hasattr(request, 'path') else ''
+            except Exception as path_error:
+                # If we can't get the path, just skip the hook to be safe
+                logging.debug(f"⚠️ Could not get request path in ensure_role_permissions_on_startup: {path_error}")
+                return None
+            
+            # CRITICAL: Skip API endpoints IMMEDIATELY - this prevents any DB operations
+            # Flask sees /api/v1/me/ (DispatcherMiddleware strips /insights prefix)
+            if (
+                not request_path or  # Empty path - skip
+                request_path.endswith('/health') or 
+                request_path.startswith('/static/') or
+                request_path.startswith('/api/') or  # This catches /api/v1/me/ after /insights is stripped
+                request_path.startswith('/insights/api/')  # Backup check in case /insights isn't stripped
+            ):
+                return None
+            
             if not getattr(app, '_role_cleanup_done', False):
                 try:
-                    with app.app_context():
-                        # 1. Ensure Public role has no permissions
-                        public_role = security_manager.get_public_role()
-                        if public_role:
-                            # Remove all permissions from Public role
-                            if public_role.permissions:
-                                public_role.permissions = []
-                                db.session.commit()
-                                logging.info("✅ Cleaned up Public role permissions on startup (removed from DB)")
-                            else:
-                                # Double-check: ensure no permissions exist in DB
-                                # Refresh the role from DB to ensure we have latest state
+                    # CRITICAL: Don't use app.app_context() here - we're already in a request context
+                    # Using app.app_context() inside a before_request hook can cause issues
+                    # Just use the current request context
+                    
+                    # 1. Ensure Public role has no permissions
+                    public_role = security_manager.get_public_role()
+                    if public_role:
+                        # Remove all permissions from Public role
+                        if public_role.permissions:
+                            public_role.permissions = []
+                            db.session.commit()
+                            logging.info("✅ Cleaned up Public role permissions on startup (removed from DB)")
+                        else:
+                            # Double-check: ensure no permissions exist in DB
+                            # Refresh the role from DB to ensure we have latest state
+                            try:
                                 db.session.refresh(public_role)
                                 if public_role.permissions:
                                     # If permissions still exist, remove them
@@ -573,36 +846,50 @@ def FLASK_APP_MUTATOR(app):
                                     logging.info("✅ Removed Public role permissions from DB (second check)")
                                 else:
                                     logging.debug("✅ Public role already has no permissions in DB")
+                            except Exception as refresh_error:
+                                # If refresh fails, rollback and continue
+                                db.session.rollback()
+                                logging.warning(f"⚠️ Could not refresh Public role: {refresh_error}")
                         
                         # 2. Ensure Gamma role has drill-to-detail permissions
                         # Use dedicated function to add permissions if missing
-                        gamma_role = security_manager.find_role("Gamma")
-                        if gamma_role:
-                            db.session.refresh(gamma_role)
-                            can_drill_pvm = security_manager.find_permission_view_menu("can_drill", "Dashboard")
-                            can_samples_pvm = security_manager.find_permission_view_menu("can_samples", "Datasource")
-                            
-                            has_can_drill = can_drill_pvm and can_drill_pvm in gamma_role.permissions
-                            has_can_samples = can_samples_pvm and can_samples_pvm in gamma_role.permissions
-                            
-                            if not has_can_drill or not has_can_samples:
-                                logging.warning(
-                                    f"⚠️ Gamma role missing drill permissions on startup: "
-                                    f"can_drill={has_can_drill}, can_samples={has_can_samples}. "
-                                    f"Adding missing permissions..."
-                                )
-                                add_drill_permissions_to_gamma_role()
+                        try:
+                            gamma_role = security_manager.find_role("Gamma")
+                            if gamma_role:
+                                db.session.refresh(gamma_role)
+                                can_drill_pvm = security_manager.find_permission_view_menu("can_drill", "Dashboard")
+                                can_samples_pvm = security_manager.find_permission_view_menu("can_samples", "Datasource")
+                                
+                                has_can_drill = can_drill_pvm and can_drill_pvm in gamma_role.permissions
+                                has_can_samples = can_samples_pvm and can_samples_pvm in gamma_role.permissions
+                                
+                                if not has_can_drill or not has_can_samples:
+                                    logging.warning(
+                                        f"⚠️ Gamma role missing drill permissions on startup: "
+                                        f"can_drill={has_can_drill}, can_samples={has_can_samples}. "
+                                        f"Adding missing permissions..."
+                                    )
+                                    add_drill_permissions_to_gamma_role()
                             else:
-                                # Permissions already present - no need to log
-                                # logging.debug("✅ Gamma role already has all required drill-to-detail permissions")
-                                pass
-                        else:
-                            logging.warning("⚠️ Gamma role not found during startup check")
+                                logging.warning("⚠️ Gamma role not found during startup check")
+                        except Exception as gamma_error:
+                            # If Gamma role operations fail, rollback and continue
+                            db.session.rollback()
+                            logging.warning(f"⚠️ Could not check/update Gamma role permissions: {gamma_error}")
                     
                     app._role_cleanup_done = True
                 except Exception as e:
+                    # CRITICAL: Always rollback on any exception to prevent session issues
+                    try:
+                        db.session.rollback()
+                    except Exception:
+                        pass  # Ignore rollback errors
                     logging.warning(f"⚠️ Could not ensure role permissions on startup: {e}", exc_info=True)
-                    # Don't fail the request if cleanup fails
+                    # Don't fail the request if cleanup fails - mark as done to prevent retries
+                    app._role_cleanup_done = True
+                
+                # CRITICAL: Always return None to allow request to continue
+                return None
         
     except Exception as e:
         logging.error(f"❌ Failed to override sync_role_definitions: {e}", exc_info=True)
@@ -620,6 +907,10 @@ STATIC_ASSETS_PREFIX = "/insights"  # Must include /insights for template URL ge
 # The navbar template (appbuilder/navbar.html) uses {{ appbuilder.app_icon }} directly
 # without assets_prefix, so we need to include /insights in the path here
 APP_ICON = "/insights/static/assets/images/superset-logo-horiz.png"
+
+# Override LOGO_TARGET_PATH to include /insights prefix
+# This ensures clicking the Superset logo redirects to /insights/superset/welcome/
+LOGO_TARGET_PATH = "/insights/superset/welcome/"
 
 WTF_CSRF_TIME_LIMIT = None
 
@@ -821,8 +1112,14 @@ else:
 class CeleryConfig:
     # IMPORTANT: Only valid Celery configuration attributes should be class attributes
     # broker_url and result_backend are computed above and assigned here
-    broker_url = _broker_url
+    broker_url = _broker_url  # CRITICAL: Set broker URL from computed value
     result_backend = _result_backend
+    
+    # Log broker configuration at module load time (for debugging)
+    import logging
+    _logger = logging.getLogger(__name__)
+    _logger.info(f"🔧 CeleryConfig initialized with broker_url: {_broker_url[:50]}..." if len(_broker_url) > 50 else f"🔧 CeleryConfig initialized with broker_url: {_broker_url}")
+    _logger.info(f"🔧 CeleryConfig initialized with result_backend: {_result_backend[:50]}..." if len(_result_backend) > 50 else f"🔧 CeleryConfig initialized with result_backend: {_result_backend}")
 
     # Import tasks that Celery workers need to execute
     # CRITICAL: Must explicitly import async_queries module for tasks to be registered
@@ -835,13 +1132,8 @@ class CeleryConfig:
     )
 
     # Worker configuration
-    worker_prefetch_multiplier = 10  # Prefetch 10 tasks at a time
+    worker_prefetch_multiplier = 1  # Prefetch 1 task at a time for fair distribution
     task_acks_late = True  # Acknowledge tasks after completion (safer)
-
-    # Transport options
-    # For RabbitMQ: Some options are used (heartbeat, connection pooling)
-    # For Redis: These help with Lua script compatibility (but KVRocks still won't work reliably)
-    # The NOSCRIPT error occurs when using KVRocks because it has limited Lua script support
     broker_transport_options = {
         "visibility_timeout": 3600,  # 1 hour
         "retry_policy": {
@@ -1598,15 +1890,37 @@ def bootstrap_overrides(bootstrap_data):
                 domain = domain.split(":")[0]
     
     # Construct WebSocket URL dynamically based on request domain
+    # CRITICAL: In production behind reverse proxy, WebSocket should use same domain/port as main app
+    # Don't include port 8080 unless explicitly configured (for local dev)
     if domain and domain != "localhost" and domain != "127.0.0.1":
-        # Use detected/configured domain
-        port = os.getenv("WEBSOCKET_PORT", "8080")
-        ws_url = f"{protocol}://{domain}:{port}/insights"
+        # Production: Use same domain as request, same port (or no port if behind proxy)
+        # Check if WebSocket port is explicitly set and different from main app port
+        websocket_port_env = os.getenv("WEBSOCKET_PORT")
+        if websocket_port_env and websocket_port_env != "8080":
+            # Explicit port configured - use it
+            ws_url = f"{protocol}://{domain}:{websocket_port_env}/insights"
+        else:
+            # No explicit port or default 8080 - use same port as main app (or no port if behind proxy)
+            # In production behind reverse proxy, WebSocket runs on same port as Flask app
+            # CRITICAL: For WebSocket behind reverse proxy, don't include port (proxy handles it)
+            # The WebSocket server should be accessible on the same domain/port as the main app
+            # Extract port from request if available AND it's not a default port
+            if has_request_context() and ":" in request.host:
+                request_port = request.host.split(":")[1]
+                # Only include port if it's not a default port (80 for HTTP, 443 for HTTPS)
+                if request_port not in ("80", "443"):
+                    ws_url = f"{protocol}://{domain}:{request_port}/insights"
+                else:
+                    # Default port - don't include it (proxy handles it)
+                    ws_url = f"{protocol}://{domain}/insights"
+            else:
+                # Behind reverse proxy - no port needed
+                ws_url = f"{protocol}://{domain}/insights"
         bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL"] = ws_url
         # Debug log removed - uncomment for troubleshooting WebSocket URL configuration
         # print(f"🔧 Set WebSocket URL dynamically: {ws_url} (from request domain: {domain})")
     elif "localhost" in ws_url or "127.0.0.1" in ws_url or not ws_url:
-        # Fallback: use environment or default
+        # Local dev: use explicit port
         websocket_host = os.getenv("WEBSOCKET_HOST") or domain or "localhost"
         websocket_port = os.getenv("WEBSOCKET_PORT", "8080")
         websocket_protocol = os.getenv("WEBSOCKET_PROTOCOL") or protocol
