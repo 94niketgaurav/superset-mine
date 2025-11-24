@@ -368,26 +368,60 @@ echo "✅ Initialization complete. Starting all services..."
 start_log_rotation_daemon
 
 # ========================
-# Start Celery Worker
+# Check GLOBAL_ASYNC_QUERIES Feature Flag
 # ========================
 echo ""
-echo "🌾 Starting Celery worker for async queries..."
+echo "🔍 Checking GLOBAL_ASYNC_QUERIES feature flag..."
 
-# Check Redis connectivity (for result backend and cache - not broker since we use RabbitMQ)
-if [ -n "$RABBITMQ_HOST" ]; then
-    echo "✅ Using RabbitMQ as Celery broker (Redis Lua scripts not needed)"
-    echo "   Checking Redis connectivity for result backend and cache..."
-    if python -c "import redis; import os; r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', '6379')), password=os.getenv('REDIS_PASSWORD', '') or None, socket_connect_timeout=5); r.ping()" 2>/dev/null; then
-        echo "✅ Redis is accessible (for result backend and cache)"
-    else
-        echo "⚠️  Warning: Cannot connect to Redis. Result backend and cache may not work properly."
-        echo "   Make sure Redis is running and accessible at ${REDIS_HOST:-localhost}:${REDIS_PORT:-6379}"
-        echo "   Continuing anyway..."
-    fi
+# Check if GLOBAL_ASYNC_QUERIES is enabled
+GLOBAL_ASYNC_QUERIES_ENABLED=$(python -c "
+import sys
+import os
+sys.path.insert(0, '/app')
+os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
+try:
+    from superset import create_app
+    flask_app = create_app()
+    with flask_app.app_context():
+        from superset.extensions import feature_flag_manager
+        is_enabled = feature_flag_manager.is_feature_enabled('GLOBAL_ASYNC_QUERIES')
+        print('true' if is_enabled else 'false')
+except Exception as e:
+    # Default to false if we can't check (safer)
+    print('false')
+" 2>/dev/null || echo "false")
+
+if [ "$GLOBAL_ASYNC_QUERIES_ENABLED" = "true" ]; then
+    echo "✅ GLOBAL_ASYNC_QUERIES is enabled - Celery workers will be started"
+    CELERY_WORKER_SHOULD_START=true
 else
-    echo "ℹ️  RabbitMQ not configured - Celery will use Redis as broker (fallback)"
-    echo "   Note: Redis Lua script support is required when using Redis as broker"
+    echo "ℹ️  GLOBAL_ASYNC_QUERIES is disabled - Skipping Celery worker startup"
+    echo "   All queries will run synchronously (no async processing)"
+    CELERY_WORKER_SHOULD_START=false
 fi
+echo ""
+
+# ========================
+# Start Celery Worker (only if GLOBAL_ASYNC_QUERIES is enabled)
+# ========================
+if [ "$CELERY_WORKER_SHOULD_START" = "true" ]; then
+    echo "🌾 Starting Celery worker for async queries..."
+
+    # Check Redis connectivity (for result backend and cache - not broker since we use RabbitMQ)
+    if [ -n "$RABBITMQ_HOST" ]; then
+        echo "✅ Using RabbitMQ as Celery broker (Redis Lua scripts not needed)"
+        echo "   Checking Redis connectivity for result backend and cache..."
+        if python -c "import redis; import os; r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', '6379')), password=os.getenv('REDIS_PASSWORD', '') or None, socket_connect_timeout=5); r.ping()" 2>/dev/null; then
+            echo "✅ Redis is accessible (for result backend and cache)"
+        else
+            echo "⚠️  Warning: Cannot connect to Redis. Result backend and cache may not work properly."
+            echo "   Make sure Redis is running and accessible at ${REDIS_HOST:-localhost}:${REDIS_PORT:-6379}"
+            echo "   Continuing anyway..."
+        fi
+    else
+        echo "ℹ️  RabbitMQ not configured - Celery will use Redis as broker (fallback)"
+        echo "   Note: Redis Lua script support is required when using Redis as broker"
+    fi
 
 # Start Celery worker
 # Concurrency is configurable via CELERY_CONCURRENCY env var (default: 6)
@@ -413,10 +447,10 @@ CELERY_WORKER_LOG_MAX_SIZE=${CELERY_WORKER_LOG_MAX_SIZE:-10485760}  # 10MB defau
 # Rotate before starting
 rotate_log_if_needed "$CELERY_WORKER_LOG" "$CELERY_WORKER_LOG_MAX_SIZE"
 
-# Start Celery worker with reduced log level (warning instead of info to reduce log volume)
+# Start Celery worker with INFO log level by default for debugging async queries
 # In Kubernetes, logs go to stdout/stderr which are handled by the container runtime
 # We still write to file for debugging, but with rotation
-CELERY_LOG_LEVEL=${CELERY_LOG_LEVEL:-warning}  # Use 'warning' to reduce log volume (change to 'info' if needed)
+CELERY_LOG_LEVEL=${CELERY_LOG_LEVEL:-info}  # Use 'info' to see task processing (change to 'warning' to reduce log volume)
 
 # Make concurrency configurable via CELERY_CONCURRENCY env var (default: 6)
 CELERY_CONCURRENCY=${CELERY_CONCURRENCY:-6}
@@ -780,12 +814,18 @@ except Exception as e:
         echo "   💡 Common issues: Redis connection, NOSCRIPT errors, or permission issues"
     fi
 done
+else
+    # GLOBAL_ASYNC_QUERIES is disabled - skip Celery worker startup
+    echo "ℹ️  Skipping Celery worker startup (GLOBAL_ASYNC_QUERIES is disabled)"
+    CELERY_WORKER_PID=""
+fi
 
 # ========================
-# Start Celery Beat
+# Start Celery Beat (only if GLOBAL_ASYNC_QUERIES is enabled)
 # ========================
-echo ""
-echo "⏰ Starting Celery Beat for scheduled tasks..."
+if [ "$CELERY_WORKER_SHOULD_START" = "true" ]; then
+    echo ""
+    echo "⏰ Starting Celery Beat for scheduled tasks..."
 
 # Set up log rotation for Celery Beat
 CELERY_BEAT_LOG="/tmp/celery_beat.log"
@@ -802,21 +842,27 @@ CELERY_BEAT_PID=$!
 
 sleep 2  # Give beat time to start
 
-# Check if beat started successfully
-if ps -p $CELERY_BEAT_PID > /dev/null 2>&1 || pgrep -f "celery.*beat" > /dev/null; then
-    echo "✅ Celery Beat started successfully (PID: ${CELERY_BEAT_PID:-$(pgrep -f 'celery.*beat' | head -1)})"
+    # Check if beat started successfully
+    if ps -p $CELERY_BEAT_PID > /dev/null 2>&1 || pgrep -f "celery.*beat" > /dev/null; then
+        echo "✅ Celery Beat started successfully (PID: ${CELERY_BEAT_PID:-$(pgrep -f 'celery.*beat' | head -1)})"
+    else
+        echo "⚠️  Warning: Celery Beat may not have started. Check logs: /tmp/celery_beat.log"
+    fi
 else
-    echo "⚠️  Warning: Celery Beat may not have started. Check logs: /tmp/celery_beat.log"
+    # GLOBAL_ASYNC_QUERIES is disabled - skip Celery Beat startup
+    echo "ℹ️  Skipping Celery Beat startup (GLOBAL_ASYNC_QUERIES is disabled)"
+    CELERY_BEAT_PID=""
 fi
 
 # ========================
-# Start WebSocket Server
+# Start WebSocket Server (only if GLOBAL_ASYNC_QUERIES is enabled)
 # ========================
-echo ""
-echo "🔌 Starting WebSocket server for async queries..."
+if [ "$CELERY_WORKER_SHOULD_START" = "true" ]; then
+    echo ""
+    echo "🔌 Starting WebSocket server for async queries..."
 
-# Check if superset-websocket directory exists
-if [ ! -d "/app/superset-websocket" ]; then
+    # Check if superset-websocket directory exists
+    if [ ! -d "/app/superset-websocket" ]; then
     echo "⚠️  Warning: superset-websocket directory not found. Skipping WebSocket server."
     echo "   WebSocket features will fall back to HTTP polling."
     WEBSOCKET_SHOULD_START=false
@@ -1452,7 +1498,13 @@ print(secret)
     
     # Return to app directory
     cd /app
-fi  # Close if [ ! -d "/app/superset-websocket" ] from line 819
+    fi  # Close if [ ! -d "/app/superset-websocket" ] from line 865
+else
+    # GLOBAL_ASYNC_QUERIES is disabled - skip WebSocket server startup
+    echo "ℹ️  Skipping WebSocket server startup (GLOBAL_ASYNC_QUERIES is disabled)"
+    WEBSOCKET_PID=""
+    WEBSOCKET_SHOULD_START=false
+fi  # Close if [ "$CELERY_WORKER_SHOULD_START" = "true" ] for WebSocket
 
 # ========================
 # Start Flask Application

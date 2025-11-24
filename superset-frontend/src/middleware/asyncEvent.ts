@@ -174,8 +174,28 @@ export const waitForAsyncData = async (asyncResponse: AsyncEvent) =>
       }
     }, noActivityTimeoutMs);
     
+    // Track when job was first seen in PENDING status
+    let pendingStartTime: number | null = null;
+    const PENDING_TIMEOUT_MS = 60 * 1000; // 60 seconds - if job stays PENDING this long, consider it stuck
+    
     const listener = async (asyncEvent: AsyncEvent) => {
-      logging.debug(`Listener triggered for job_id: ${jobId}, status: ${asyncEvent.status}`);
+      const eventJobId = asyncEvent.job_id;
+      const eventStatus = asyncEvent.status;
+      const eventChannelId = asyncEvent.channel_id;
+      
+      // CRITICAL: Verify job_id matches - if not, this event is for a different job
+      if (eventJobId !== jobId) {
+        logging.warn(
+          `⚠️  Job ID mismatch in listener: expected ${jobId}, got ${eventJobId}. ` +
+          `This event will be ignored. channel_id: ${eventChannelId}, status: ${eventStatus}`
+        );
+        return; // Ignore events for different jobs
+      }
+      
+      logging.debug(
+        `Listener triggered for job_id: ${jobId}, status: ${eventStatus}, ` +
+        `channel_id: ${eventChannelId}, event_id: ${asyncEvent.id || 'none'}`
+      );
       
       // Mark that we've received at least one event
       hasReceivedAnyEvent = true;
@@ -186,12 +206,71 @@ export const waitForAsyncData = async (asyncResponse: AsyncEvent) =>
         noActivityTimeoutId = 0;
       }
       
-      // Re-set overall timeout when we receive an event (prevents timeout if query takes longer)
-      // This ensures we don't timeout if query is progressing but taking time
-      setOverallTimeout();
+      // CRITICAL: Track PENDING status duration - if job stays PENDING too long, timeout it
+      if (asyncEvent.status === JOB_STATUS.PENDING) {
+        if (pendingStartTime === null) {
+          // First time seeing PENDING - record the time
+          pendingStartTime = Date.now();
+          logging.debug(`Job ${jobId} entered PENDING status, tracking duration`);
+        } else {
+          // Still PENDING - check if it's been too long
+          const pendingDuration = Date.now() - pendingStartTime;
+          if (pendingDuration > PENDING_TIMEOUT_MS) {
+            // Job has been PENDING for too long - consider it stuck and timeout
+            logging.error(
+              `⏱️  Job ${jobId} has been PENDING for ${pendingDuration / 1000}s, timing out as stuck`
+            );
+            removeListener(jobId);
+            clearAllTimeouts();
+            const error = new Error(
+              `Async query stuck: Job ${jobId} remained in PENDING status for ${pendingDuration / 1000}s without transitioning to RUNNING. This usually means Celery workers are not processing tasks.`
+            );
+            // Add error_type to match SupersetApiError format
+            (error as any).error_type = 'ASYNC_QUERY_STUCK';
+            (error as any).status = 408; // Request Timeout
+            reject(error);
+            return;
+          }
+        }
+        // Don't reset overall timeout for PENDING events - let it timeout if stuck
+        // Only reset timeout when we see RUNNING or DONE (actual progress)
+        // But still process PENDING events to track them
+        logging.debug(`Job ${jobId} still PENDING (${Math.round((Date.now() - (pendingStartTime || Date.now())) / 1000)}s), waiting for RUNNING...`);
+        return; // Don't process PENDING events further - just track them
+      } else if (asyncEvent.status === JOB_STATUS.RUNNING) {
+        // Job transitioned to RUNNING - clear PENDING tracking and reset timeout
+        if (pendingStartTime !== null) {
+          const pendingDuration = Date.now() - pendingStartTime;
+          logging.debug(`Job ${jobId} transitioned to RUNNING after ${pendingDuration / 1000}s in PENDING`);
+        }
+        pendingStartTime = null;
+        // Re-set overall timeout when we receive RUNNING event (query is actually executing)
+        setOverallTimeout();
+      } else {
+        // DONE or ERROR - clear PENDING tracking
+        pendingStartTime = null;
+        // Re-set overall timeout for final states (in case of retries)
+        setOverallTimeout();
+      }
       
       switch (asyncEvent.status) {
         case JOB_STATUS.DONE: {
+          // CRITICAL: Verify result_url is present before attempting to fetch
+          if (!asyncEvent.result_url || asyncEvent.result_url === 'null' || asyncEvent.result_url === '') {
+            logging.error(
+              `❌ DONE event received for job_id: ${jobId} but result_url is missing or empty! ` +
+              `Event data: ${JSON.stringify(asyncEvent).substring(0, 200)}`
+            );
+            clearAllTimeouts();
+            removeListener(jobId);
+            reject(new Error(
+              `Async query completed but result_url is missing. ` +
+              `This indicates the backend did not properly cache the result. ` +
+              `Job ID: ${jobId}`
+            ));
+            return;
+          }
+          
           logging.debug(`Job ${jobId} completed, fetching cached data immediately from: ${asyncEvent.result_url}`);
           try {
             // Fetch data immediately - no delays
@@ -280,6 +359,12 @@ export const waitForAsyncData = async (asyncResponse: AsyncEvent) =>
           reject(err);
           break;
         }
+        case JOB_STATUS.RUNNING: {
+          logging.debug(`Job ${jobId} is RUNNING, waiting for completion...`);
+          // Don't remove listener for RUNNING state - keep waiting for DONE/ERROR
+          // Timeout is already re-set in listener function above via setOverallTimeout()
+          return; // Don't remove listener yet - keep waiting for final state
+        }
         default: {
           logging.debug(`Received event for job_id: ${jobId} with status: ${asyncEvent.status} (waiting for done/error)`);
           // Don't remove listener for non-final states - keep waiting
@@ -339,7 +424,8 @@ export const waitForAsyncData = async (asyncResponse: AsyncEvent) =>
       try {
         logging.debug(`Checking API for existing events for job_id: ${jobId} (non-blocking)`);
         // Check recent events from API (without last_id to catch missed events)
-        const { result: events } = await fetchEvents({});
+        const response = await fetchEvents({});
+        const events = response?.result || [];
         if (events?.length) {
           // Filter events for this specific job_id
           const jobEvents = events.filter((e: AsyncEvent) => e.job_id === jobId);
@@ -362,7 +448,7 @@ export const waitForAsyncData = async (asyncResponse: AsyncEvent) =>
 
 const fetchEvents = makeApi<
   { last_id?: string | null },
-  { result: AsyncEvent[] }
+  { result: AsyncEvent[]; latest_id?: string | null }
 >({
   method: 'GET',
   endpoint: POLLING_URL,
@@ -474,10 +560,43 @@ const loadEventsFromApi = async () => {
         `Polling for async events (${activeListeners} active listener(s), ` +
         `last_id: ${lastReceivedEventId || 'none'})`
       );
-      const { result: events } = await fetchEvents(eventArgs);
+      const response = await fetchEvents(eventArgs);
+      const events = response?.result || [];
+      const latestId = response?.latest_id;
+      
+      // CRITICAL: Log event details to verify events are being received from KVRocks
       if (events?.length) {
-        logging.debug(`Received ${events.length} event(s) from polling`);
+        const eventStatuses = events.map(e => e?.status).filter(Boolean);
+        const eventJobIds = events.map(e => e?.job_id).filter(Boolean);
+        logging.debug(
+          `Received ${events.length} event(s) from polling: ` +
+          `statuses=[${eventStatuses.join(', ')}], ` +
+          `job_ids=[${eventJobIds.join(', ')}], ` +
+          `latest_id=${latestId || 'none'}`
+        );
         await processEvents(events);
+        
+        // CRITICAL: Update lastReceivedEventId with the latest event ID from response
+        // This prevents infinite polling with the same last_id
+        if (latestId) {
+          lastReceivedEventId = latestId;
+          try {
+            localStorage.setItem(LOCALSTORAGE_KEY, latestId);
+          } catch (err) {
+            logging.warn('Error saving latest event Id to localStorage', err);
+          }
+        } else if (events.length > 0) {
+          // Fallback: use the last event's ID if latest_id not provided
+          const lastEvent = events[events.length - 1];
+          if (lastEvent?.id) {
+            lastReceivedEventId = lastEvent.id;
+            try {
+              localStorage.setItem(LOCALSTORAGE_KEY, lastEvent.id);
+            } catch (err) {
+              logging.warn('Error saving event Id to localStorage', err);
+            }
+          }
+        }
       } else {
         logging.debug('No new events from polling');
       }
@@ -486,14 +605,27 @@ const loadEventsFromApi = async () => {
     }
   } else {
     logging.debug('No active listeners, skipping event polling');
+    // Stop polling if no active listeners
+    if (pollingTimeoutId) {
+      clearTimeout(pollingTimeoutId);
+      pollingTimeoutId = 0;
+    }
+    return;
   }
 
   // Continue polling if:
   // 1. Transport is explicitly set to polling, OR
   // 2. There are active listeners (even if WebSocket is configured, use polling as backup)
   // This ensures events are received even if WebSocket fails or is slow
+  // CRITICAL: Only poll if there are active listeners to prevent infinite polling
   if (transport === TRANSPORT_POLLING || activeListeners > 0) {
     pollingTimeoutId = window.setTimeout(loadEventsFromApi, pollingDelayMs);
+  } else {
+    // Stop polling if no active listeners and not using polling transport
+    if (pollingTimeoutId) {
+      clearTimeout(pollingTimeoutId);
+      pollingTimeoutId = 0;
+    }
   }
 };
 
@@ -522,25 +654,57 @@ let ws: WebSocket;
 const wsConnect = (): void => {
   let url = config.GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL || '';
   
+  // Log WebSocket connection attempt
+  if (!url) {
+    logging.warn('GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL is not configured, falling back to HTTP polling');
+    loadEventsFromApi();
+    return;
+  }
+  
   // WebSocket server now supports both /insights and / paths
   // Keep the URL as configured (should already have /insights if needed)
-  if (url) {
-    try {
-      const urlObj = new URL(url, window.location.href);
-      
-      // Remove trailing slash from path (but keep query params)
-      if (urlObj.pathname.endsWith('/') && urlObj.pathname !== '/') {
-        urlObj.pathname = urlObj.pathname.slice(0, -1);
-        url = urlObj.toString();
-      } else if (url.endsWith('/') && !url.includes('?')) {
-        url = url.slice(0, -1);
-      }
-    } catch (e) {
-      // If URL parsing fails, just remove trailing slash if present
-      if (url.endsWith('/') && !url.includes('?')) {
-        url = url.slice(0, -1);
+  try {
+    const urlObj = new URL(url, window.location.href);
+    
+    // CRITICAL: If URL doesn't have a protocol, use window.location.protocol
+    if (!urlObj.protocol || urlObj.protocol === ':') {
+      urlObj.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    }
+    
+    // CRITICAL: If URL doesn't have a host, use window.location.hostname
+    if (!urlObj.hostname || urlObj.hostname === '') {
+      urlObj.hostname = window.location.hostname;
+    }
+    
+    // CRITICAL: If URL doesn't have a port and we're not using default ports, preserve original port
+    // For wss://, default port is 443; for ws://, default port is 80
+    if (!urlObj.port) {
+      const defaultPort = urlObj.protocol === 'wss:' ? '443' : '80';
+      // Only add port if window.location.port exists and is not default
+      if (window.location.port && window.location.port !== defaultPort && window.location.port !== '') {
+        urlObj.port = window.location.port;
       }
     }
+    
+    // Ensure /insights path is present
+    if (!urlObj.pathname.startsWith('/insights')) {
+      urlObj.pathname = '/insights' + (urlObj.pathname === '/' ? '' : urlObj.pathname);
+    }
+    
+    // Remove trailing slash from path (but keep query params)
+    if (urlObj.pathname.endsWith('/') && urlObj.pathname !== '/') {
+      urlObj.pathname = urlObj.pathname.slice(0, -1);
+    }
+    
+    url = urlObj.toString();
+  } catch (e) {
+    logging.error(`Failed to parse WebSocket URL: ${url}, error: ${e}`);
+    // Fallback: try to construct URL manually
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const hostname = window.location.hostname;
+    const port = window.location.port ? `:${window.location.port}` : '';
+    url = `${protocol}//${hostname}${port}/insights`;
+    logging.warn(`Using fallback WebSocket URL: ${url}`);
   }
   
   if (lastReceivedEventId) {
@@ -548,43 +712,48 @@ const wsConnect = (): void => {
     url += `last_id=${lastReceivedEventId}`;
   }
   
-  // Silently create WebSocket connection - no logging to reduce console noise
+  logging.info(`Attempting WebSocket connection to: ${url}`);
+  
+  // Create WebSocket connection
   try {
-  ws = new WebSocket(url);
+    ws = new WebSocket(url);
   } catch (err) {
-    // Silently fall back to polling if WebSocket creation fails
+    logging.error(`Failed to create WebSocket connection: ${err}, falling back to HTTP polling`);
     loadEventsFromApi();
     return;
   }
 
   ws.addEventListener('open', () => {
-    // Silently handle successful connection - no logging
+    // Log successful WebSocket connection
+    logging.info(`WebSocket connected successfully: ${url}`);
     clearTimeout(wsConnectTimeout);
     wsConnectRetries = 0;
   });
 
   ws.addEventListener('close', (event) => {
-    // Silently handle close events - no logging to reduce console noise
+    // Log close events for debugging
+    logging.warn(`WebSocket closed: code=${event.code}, reason=${event.reason || 'none'}, wasClean=${event.wasClean}, URL: ${url}`);
     wsConnectTimeout = setTimeout(() => {
       wsConnectRetries += 1;
       if (wsConnectRetries <= wsConnectMaxRetries) {
-        // Silently retry - no logging
+        logging.debug(`Retrying WebSocket connection (attempt ${wsConnectRetries}/${wsConnectMaxRetries})...`);
         wsConnect();
       } else {
-        // Silently fall back to polling - no logging
+        logging.warn(`WebSocket connection failed after ${wsConnectMaxRetries} retries, falling back to HTTP polling`);
         loadEventsFromApi();
       }
     }, wsConnectErrorDelay);
   });
 
   ws.addEventListener('error', (event) => {
-    // Log WebSocket errors for debugging (but don't spam console)
-    logging.warn('WebSocket connection error, will fall back to polling if connection fails');
+    // Log WebSocket errors for debugging
+    logging.error(`WebSocket connection error: ${event.type || 'unknown error'}, URL: ${url}, readyState: ${ws.readyState}`);
     // https://developer.mozilla.org/en-US/docs/Web/API/WebSocket/readyState
     if (ws.readyState < 2) ws.close();
     // Immediately start polling as backup when WebSocket has errors
     // This ensures events are received even if WebSocket fails
     if (Object.keys(listenersByJobId).length > 0) {
+      logging.warn('Falling back to HTTP polling due to WebSocket error');
       loadEventsFromApi();
     }
   });
@@ -592,10 +761,41 @@ const wsConnect = (): void => {
   ws.addEventListener('message', async event => {
     let events: AsyncEvent[] = [];
     try {
-      events = [JSON.parse(event.data)];
-      await processEvents(events);
+      const data = JSON.parse(event.data);
+      
+      // WebSocket server sends single event objects: { id, channel_id, job_id, status, ... }
+      // Wrap in array for processEvents which expects an array
+      if (data.id || data.job_id) {
+        // Single event object
+        events = [data];
+      } else if (Array.isArray(data)) {
+        // Array of events (shouldn't happen but handle it)
+        events = data;
+      } else if (data.result && Array.isArray(data.result)) {
+        // Handle format: { result: [...] }
+        events = data.result;
+      } else {
+        logging.warn(`Unexpected WebSocket message format: ${JSON.stringify(data).substring(0, 200)}`);
+        return;
+      }
+      
+      if (events.length > 0) {
+        logging.debug(`Received ${events.length} event(s) via WebSocket`);
+        await processEvents(events);
+        
+        // Update lastReceivedEventId with the latest event ID
+        const latestEvent = events[events.length - 1];
+        if (latestEvent?.id) {
+          lastReceivedEventId = latestEvent.id;
+          try {
+            localStorage.setItem(LOCALSTORAGE_KEY, latestEvent.id);
+          } catch (err) {
+            logging.warn('Error saving WebSocket event Id to localStorage', err);
+          }
+        }
+      }
     } catch (err) {
-      logging.warn(err);
+      logging.error(`Error processing WebSocket message: ${err}, data: ${typeof event.data === 'string' ? event.data.substring(0, 200) : 'non-string data'}`);
     }
   });
 };

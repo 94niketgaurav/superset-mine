@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 from typing import Any, cast, TYPE_CHECKING
 
 from celery.exceptions import SoftTimeLimitExceeded
@@ -98,7 +99,20 @@ def load_chart_data_into_cache(
     from superset.commands.chart.data.get_data_command import ChartDataCommand
 
     job_id = job_metadata.get("job_id", "unknown")
+    task_start_time = time.time()
     logger.info(f"🚀 Starting async chart data task for job_id: {job_id}")
+
+    # CRITICAL: Verify async_query_manager is initialized before using it
+    # This can be None if the Flask app wasn't properly initialized in the worker
+    if async_query_manager is None or not hasattr(async_query_manager, 'update_job'):
+        error_msg = (
+            f"❌ CRITICAL: async_query_manager is not initialized in Celery worker! "
+            f"This usually means the Flask app wasn't properly initialized in this worker pod. "
+            f"Check that celery_app.py calls create_app() and async_query_manager_factory.init_app() is called. "
+            f"job_id: {job_id}"
+        )
+        logger.error(error_msg)
+        raise RuntimeError(error_msg)
 
     # CRITICAL: Update job status to RUNNING immediately when task starts
     # This ensures frontend knows the task is actually executing
@@ -133,18 +147,39 @@ def load_chart_data_into_cache(
                 
                 cache_key = result["cache_key"]
                 result_url = f"/api/v1/chart/data/{cache_key}"
+                query_duration = time.time() - task_start_time
                 logger.info(
                     f"✅ Chart data query completed successfully for job_id: {job_id}, "
-                    f"cache_key: {cache_key}, result_url: {result_url}"
+                    f"cache_key: {cache_key}, result_url: {result_url}, "
+                    f"duration: {query_duration:.2f}s"
                 )
                 
                 logger.debug(f"Updating job status to DONE for job_id: {job_id}")
-                async_query_manager.update_job(
-                    job_metadata,
-                    async_query_manager.STATUS_DONE,
-                    result_url=result_url,
-                )
-                logger.info(f"✅ Successfully updated job status to DONE for job_id: {job_id}")
+                try:
+                    # CRITICAL: Extract channel_id for logging
+                    channel_id = job_metadata.get('channel_id', 'unknown')
+                    async_query_manager.update_job(
+                        job_metadata,
+                        async_query_manager.STATUS_DONE,
+                        result_url=result_url,
+                    )
+                    total_duration = time.time() - task_start_time
+                    logger.info(
+                        f"✅ Successfully updated job status to DONE for job_id: {job_id}, "
+                        f"channel_id: {channel_id}, result_url: {result_url}, "
+                        f"total_task_duration: {total_duration:.2f}s. "
+                        f"Frontend should receive this DONE event via Redis Streams."
+                    )
+                except Exception as done_ex:
+                    # CRITICAL: If updating DONE status fails, log full error
+                    logger.error(
+                        f"❌ CRITICAL: Failed to update job status to DONE for job_id: {job_id}, "
+                        f"error: {done_ex}. "
+                        f"This means Redis Streams (KVRocks) write failed! "
+                        f"Frontend will not receive DONE status update!",
+                        exc_info=True
+                    )
+                    raise  # Re-raise to ensure we know status updates failed
             except SoftTimeLimitExceeded as ex:
                 logger.error(
                     f"⏱️  Timeout occurred while loading chart data for job_id: {job_id}, error: {ex}"
@@ -166,10 +201,21 @@ def load_chart_data_into_cache(
                     f"❌ Query failed for job_id: {job_id}, error: {error[:200]}"
                 )
                 logger.debug(f"Updating job status to ERROR for job_id: {job_id}")
-                async_query_manager.update_job(
-                    job_metadata, async_query_manager.STATUS_ERROR, errors=errors
-                )
-                logger.debug(f"✅ Successfully updated job status to ERROR for job_id: {job_id}")
+                try:
+                    async_query_manager.update_job(
+                        job_metadata, async_query_manager.STATUS_ERROR, errors=errors
+                    )
+                    logger.debug(f"✅ Successfully updated job status to ERROR for job_id: {job_id}")
+                except Exception as error_ex:
+                    # CRITICAL: If updating ERROR status fails, log full error
+                    logger.error(
+                        f"❌ CRITICAL: Failed to update job status to ERROR for job_id: {job_id}, "
+                        f"error: {error_ex}. "
+                        f"This means Redis Streams (KVRocks) write failed! "
+                        f"Frontend will not receive ERROR status update!",
+                        exc_info=True
+                    )
+                    # Don't re-raise - we're already in error handling
                 raise
     except Exception as outer_ex:
         # Catch any errors outside the user context (e.g., user loading failures)
@@ -204,6 +250,18 @@ def load_explore_json_into_cache(  # pylint: disable=too-many-locals
 ) -> None:
     job_id = job_metadata.get("job_id", "unknown")
     logger.info(f"🚀 Starting async explore_json task for job_id: {job_id}")
+
+    # CRITICAL: Verify async_query_manager is initialized before using it
+    # This can be None if the Flask app wasn't properly initialized in the worker
+    if async_query_manager is None or not hasattr(async_query_manager, 'update_job'):
+        error_msg = (
+            f"❌ CRITICAL: async_query_manager is not initialized in Celery worker! "
+            f"This usually means the Flask app wasn't properly initialized in this worker pod. "
+            f"Check that celery_app.py calls create_app() and async_query_manager_factory.init_app() is called. "
+            f"job_id: {job_id}"
+        )
+        logger.error(error_msg)
+        raise RuntimeError(error_msg)
 
     # CRITICAL: Update job status to RUNNING immediately when task starts
     # This ensures frontend knows the task is actually executing

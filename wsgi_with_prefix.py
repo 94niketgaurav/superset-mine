@@ -1,5 +1,9 @@
 import os
 import logging
+import time
+import hashlib
+from datetime import datetime, timedelta
+from email.utils import formatdate
 from superset.app import create_app
 
 # Set SUPERSET_CONFIG environment variable for backward compatibility
@@ -469,11 +473,6 @@ if static_folder_path:
         def cached_start_response(status, headers, exc_info=None):
             # Only add cache headers for successful responses (200 OK)
             if status.startswith('200'):
-                import os
-                import time
-                from datetime import datetime, timedelta
-                from email.utils import formatdate
-                
                 # Calculate max-age (1 year for static assets with content hashes)
                 max_age = 31536000  # 1 year in seconds
                 
@@ -493,14 +492,12 @@ if static_folder_path:
                             # Get file modification time
                             mtime = os.path.getmtime(full_file_path)
                             last_modified = datetime.fromtimestamp(mtime)
-                            
+
                             # Generate ETag from file path + modification time
-                            import hashlib
                             etag_data = f"{original_path}:{mtime}".encode()
                             etag = hashlib.md5(etag_data).hexdigest()
                         except (OSError, ValueError):
                             # Fallback to path-based ETag if we can't get mtime
-                            import hashlib
                             etag = hashlib.md5(original_path.encode()).hexdigest()
                 
                 # Build cache headers
