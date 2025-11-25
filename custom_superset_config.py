@@ -1,6 +1,7 @@
 import logging
 import os
 from urllib.parse import quote
+import uuid
 from celery.schedules import crontab
 from flask_caching.backends.rediscache import RedisCache
 from superset.config import *
@@ -326,36 +327,101 @@ def FLASK_APP_MUTATOR(app):
             
             # Check if user is a guest user
             is_guest = hasattr(g, 'user') and g.user and hasattr(g.user, 'is_guest_user') and g.user.is_guest_user
+            logging.info(f"🔍 [DatasetRestApi.get] Guest access check: dataset_id={pk}, is_guest={is_guest}")
             
             if is_guest:
                 # For guest users, check if dataset is used in accessible charts
                 try:
-                    # Get guest token resources from session or request
-                    guest_token_resources = getattr(g, 'guest_token_resources', [])
+                    logging.info(f"🔵 [DatasetRestApi.get] Entered try block for guest user, dataset {pk}")
+                    # Get guest token resources from g.user.resources (NOT g.guest_token_resources!)
+                    # CRITICAL: Guest token resources are stored in g.user.resources by the auth middleware
+                    guest_token_resources = getattr(g.user, 'resources', [])
+                    logging.info(f"📋 [DatasetRestApi.get] Guest token resources: {len(guest_token_resources)} resources, types={[r.get('type') for r in guest_token_resources]}")
                     
                     # Find charts that use this dataset and are accessible to guest
                     accessible_chart_ids = []
+                    logging.info(f"🔍 [DatasetRestApi.get] Starting to check accessible charts for dataset {pk}")
                     for resource in guest_token_resources:
                         if resource.get('type') == 'chart':
                             accessible_chart_ids.append(resource.get('id'))
                         elif resource.get('type') == 'dashboard':
                             # Get charts from dashboard
                             dashboard_id = resource.get('id')
-                            # Query charts in dashboard (simplified - in production, use proper DAO)
-                            charts = db.session.query(Slice).join(
-                                Slice.dashboards
-                            ).filter(
-                                Slice.dashboards.any(id=dashboard_id)
-                            ).all()
-                            accessible_chart_ids.extend([str(chart.id) for chart in charts])
+                            logging.info(f"🔍 [DatasetRestApi.get] Checking dashboard {dashboard_id} for charts")
+                            try:
+                                # Import models
+                                from superset.models.dashboard import Dashboard
+                                from superset.models.embedded_dashboard import EmbeddedDashboard
+                                
+                                # Try to parse as UUID first
+                                dashboard_uuid = None
+                                if isinstance(dashboard_id, str):
+                                    try:
+                                        dashboard_uuid = uuid.UUID(dashboard_id)
+                                    except (ValueError, TypeError):
+                                        pass
+                                
+                                # CRITICAL: UUID in guest token is EmbeddedDashboard UUID, not Dashboard UUID
+                                if dashboard_uuid:
+                                    # Try EmbeddedDashboard UUID first (most common case)
+                                    embedded_dashboard = db.session.query(EmbeddedDashboard).filter(
+                                        EmbeddedDashboard.uuid == dashboard_uuid
+                                    ).first()
+
+                                    if embedded_dashboard:
+                                        # Get dashboard through embedded relationship
+                                        dashboard = embedded_dashboard.dashboard
+                                        logging.info(f"✅ [DatasetRestApi.get] Found dashboard via EmbeddedDashboard UUID: dashboard_id={dashboard.id}")
+                                    else:
+                                        # Fallback: try Dashboard UUID (if Dashboard has uuid field)
+                                        dashboard = db.session.query(Dashboard).filter(Dashboard.uuid == dashboard_uuid).first()
+                                        if dashboard:
+                                            logging.info(f"✅ [DatasetRestApi.get] Found dashboard via Dashboard UUID: dashboard_id={dashboard.id}")
+                                        else:
+                                            logging.warning(f"⚠️  [DatasetRestApi.get] Dashboard UUID {str(dashboard_uuid)} not found in EmbeddedDashboard or Dashboard tables")
+                                else:
+                                    # Dashboard ID is an integer - query by id
+                                    dashboard = db.session.query(Dashboard).filter(Dashboard.id == dashboard_id).first()
+                                
+                                if dashboard:
+                                    # Refresh dashboard to ensure slices are loaded
+                                    db.session.refresh(dashboard)
+                                    # Access charts through dashboard.slices relationship
+                                    charts = dashboard.slices
+                                    
+                                    # Fallback: try direct query if slices is empty
+                                    if not charts:
+                                        logging.warning(f"⚠️  [DatasetRestApi.get] dashboard.slices is empty, trying direct query")
+                                        from superset.models.core import dashboard_slices
+                                        chart_ids = db.session.query(dashboard_slices.c.slice_id).filter(
+                                            dashboard_slices.c.dashboard_id == dashboard.id
+                                        ).all()
+                                        if chart_ids:
+                                            chart_id_list = [cid[0] for cid in chart_ids]
+                                            charts = db.session.query(Slice).filter(Slice.id.in_(chart_id_list)).all()
+                                            logging.info(f"📊 [DatasetRestApi.get] Found {len(charts)} charts via direct query")
+                                    
+                                    logging.info(f"📊 [DatasetRestApi.get] Dashboard {dashboard_id} has {len(charts)} charts")
+                                    accessible_chart_ids.extend([str(chart.id) for chart in charts])
+                                    logging.info(f"📊 [DatasetRestApi.get] Found {len(charts)} charts in dashboard {dashboard_id}, total accessible_chart_ids: {len(accessible_chart_ids)}")
+                                else:
+                                    logging.warning(f"⚠️  [DatasetRestApi.get] Dashboard {dashboard_id} not found")
+                            except Exception as dashboard_error:
+                                logging.error(f"❌ [DatasetRestApi.get] Error getting charts from dashboard {dashboard_id}: {dashboard_error}", exc_info=True)
                     
                     # Check if dataset is used in any accessible chart
-                    dataset_used = db.session.query(Slice).filter(
-                        Slice.datasource_id == pk,
-                        Slice.id.in_([int(cid) for cid in accessible_chart_ids if cid.isdigit()])
-                    ).first()
-                    
+                    # Check if we have any accessible charts
+                    if accessible_chart_ids:
+                        dataset_used = db.session.query(Slice).filter(
+                            Slice.datasource_id == pk,
+                            Slice.id.in_([int(cid) for cid in accessible_chart_ids if cid.isdigit()])
+                        ).first()
+                    else:
+                        dataset_used = None
+                        logging.info(f"⚠️  [DatasetRestApi.get] No accessible charts found for dataset {pk}, cannot grant access")
+
                     if dataset_used:
+                        logging.info(f"✅ [DatasetRestApi.get] Dataset {pk} is accessible to guest user via chart/dashboard")
                         # Temporarily bypass DatasourceFilter for guest users
                         # Save original base_filters
                         original_filters = self.base_filters.copy()
@@ -366,7 +432,12 @@ def FLASK_APP_MUTATOR(app):
                                 if not (isinstance(f, list) and len(f) > 1 and 'DatasourceFilter' in str(f[1]))
                             ]
                             # Call original method
-                            return original_dataset_get(self, pk, **kwargs)
+                            logging.info(f"🚀 [DatasetRestApi.get] Calling original_dataset_get for dataset {pk} (DatasourceFilter bypassed)")
+                            try:
+                                return original_dataset_get(self, pk, **kwargs)
+                            except Exception as call_error:
+                                logging.error(f"❌ [DatasetRestApi.get] original_dataset_get FAILED for dataset {pk}: {type(call_error).__name__}: {call_error}", exc_info=True)
+                                raise
                         finally:
                             # Restore original filters
                             self.base_filters = original_filters
@@ -374,7 +445,7 @@ def FLASK_APP_MUTATOR(app):
                         # Dataset not accessible to guest user
                         return self.response_404()
                 except Exception as e:
-                    logging.warning(f"Error checking guest access to dataset {pk}: {e}", exc_info=True)
+                    logging.error(f"Error checking guest access to dataset {pk}: {e}", exc_info=True)
                     # Fallback: try original method (might fail with 404, which is acceptable)
                     return original_dataset_get(self, pk, **kwargs)
             else:
@@ -510,19 +581,6 @@ def FLASK_APP_MUTATOR(app):
                         elif resource.get('type') == 'dashboard':
                             # Get charts from dashboard
                             dashboard_id = resource.get('id')
-                            try:
-                                from superset.models.slice import Slice
-                                from superset.extensions import db
-                                charts = db.session.query(Slice).join(
-                                    Slice.dashboards
-                                ).filter(
-                                    Slice.dashboards.any(id=int(dashboard_id)) if dashboard_id and str(dashboard_id).isdigit() else False
-                                ).all()
-                                accessible_chart_ids.extend([str(chart.id) for chart in charts])
-                            except Exception:
-                                pass
-                    
-                    # Check if datasource is used in any accessible chart
                     if accessible_chart_ids and datasource_id:
                         try:
                             from superset.models.slice import Slice
@@ -575,7 +633,7 @@ def FLASK_APP_MUTATOR(app):
                                     from superset.extensions import db
                                     charts = db.session.query(Slice).join(
                                         Slice.dashboards
-                                    ).filter(
+                                        ).filter(
                                         Slice.dashboards.any(id=int(dashboard_id)) if dashboard_id and str(dashboard_id).isdigit() else False
                                     ).all()
                                     accessible_chart_ids.extend([str(chart.id) for chart in charts])
@@ -714,14 +772,26 @@ def FLASK_APP_MUTATOR(app):
                     if can_samples_pvm not in gamma_role.permissions:
                         gamma_role.permissions.append(can_samples_pvm)
                         permissions_added.append("can_samples on Datasource")
-                        # Only log when actually adding permissions, not when already present
-                        # logging.info("✅ Adding can_samples on Datasource to Gamma role")
-                    # else:
-                    #     logging.debug("✅ Gamma role already has can_samples on Datasource")
                 else:
                     logging.warning("⚠️ can_samples on Datasource permission not found, skipping")
                 
                 # Commit changes if any permissions were added
+                # Permission 3: can_read on Dataset (required for dataset metadata access)
+                can_read_dataset_pvm = security_manager.find_permission_view_menu("can_read", "Dataset")
+                if not can_read_dataset_pvm:
+                    try:
+                        can_read_dataset_pvm = security_manager.add_permission_view_menu("can_read", "Dataset")
+                        db.session.commit()
+                        logging.info("✅ Created permission: can_read on Dataset")
+                    except Exception as e:
+                        logging.warning(f"⚠️ Could not create can_read permission: {e}", exc_info=True)
+                        can_read_dataset_pvm = security_manager.find_permission_view_menu("can_read", "Dataset")
+                if can_read_dataset_pvm and can_read_dataset_pvm not in gamma_role.permissions:
+                    gamma_role.permissions.append(can_read_dataset_pvm)
+                    logging.info("✅ Added permission: can_read on Dataset to Gamma role")
+                    permissions_added.append("can_read on Dataset")
+                elif can_read_dataset_pvm and can_read_dataset_pvm in gamma_role.permissions:
+                    logging.debug("✅ Permission can_read on Dataset already exists in Gamma role")
                 if permissions_added:
                     db.session.commit()
                     logging.info(f"✅ Successfully added drill-to-detail permissions to Gamma role: {', '.join(permissions_added)}")
@@ -731,15 +801,17 @@ def FLASK_APP_MUTATOR(app):
                     db.session.refresh(gamma_role)
                     has_can_drill = can_drill_pvm and can_drill_pvm in gamma_role.permissions
                     has_can_samples = can_samples_pvm and can_samples_pvm in gamma_role.permissions
+                    has_can_read = can_read_dataset_pvm and can_read_dataset_pvm in gamma_role.permissions
+
                     
-                    if has_can_drill and has_can_samples:
+                    if has_can_drill and has_can_samples and has_can_read:
                         # Permissions already present - no need to log
                         # logging.info("✅ Gamma role already has all required drill-to-detail permissions")
                         return True
                     else:
                         logging.warning(
                             f"⚠️ Gamma role missing drill permissions: "
-                            f"can_drill={has_can_drill}, can_samples={has_can_samples}"
+                            f"can_drill={has_can_drill}, can_samples={has_can_samples}, can_read={has_can_read}"
                         )
                         return False
                         
@@ -814,6 +886,8 @@ def FLASK_APP_MUTATOR(app):
             if (
                 not request_path or  # Empty path - skip
                 request_path.endswith('/health') or 
+                request_path.endswith('/healthcheck') or
+                request_path.endswith('/ping') or
                 request_path.startswith('/static/') or
                 request_path.startswith('/api/') or  # This catches /api/v1/me/ after /insights is stripped
                 request_path.startswith('/insights/api/')  # Backup check in case /insights isn't stripped
@@ -862,11 +936,13 @@ def FLASK_APP_MUTATOR(app):
                                 
                                 has_can_drill = can_drill_pvm and can_drill_pvm in gamma_role.permissions
                                 has_can_samples = can_samples_pvm and can_samples_pvm in gamma_role.permissions
-                                
+                                can_read_pvm = security_manager.find_permission_view_menu("can_read", "Dataset")
+                                has_can_read = can_read_pvm and can_read_pvm in gamma_role.permissions if can_read_pvm else False
+
                                 if not has_can_drill or not has_can_samples:
                                     logging.warning(
                                         f"⚠️ Gamma role missing drill permissions on startup: "
-                                        f"can_drill={has_can_drill}, can_samples={has_can_samples}. "
+                                        f"can_drill={has_can_drill}, can_samples={has_can_samples}, can_read={has_can_read}. "
                                         f"Adding missing permissions..."
                                     )
                                     add_drill_permissions_to_gamma_role()
