@@ -1023,11 +1023,21 @@ PREFERRED_URL_SCHEME = "https"  # Changed from http to match production
 WEBSERVER_ADDRESS = "0.0.0.0"
 WEBSERVER_PORT = 8088
 
+# ========================
+# CACHE CONFIGURATION - OPTIMIZED FOR FRESHNESS
+# ========================
+# IMPORTANT: Reduced cache timeouts for more up-to-date data
+# Old setting was 86400s (24h) which caused stale data issues
+# New settings balance performance with data freshness
+
+# Get cache key prefix from env, or use deployment-specific default
+CACHE_KEY_PREFIX = os.getenv("CACHE_KEY_PREFIX", "superset_")
+
 # KVRocks Redis cache configuration
 CACHE_CONFIG = {
     "CACHE_TYPE": "RedisCache",
-    "CACHE_DEFAULT_TIMEOUT": 86400,  # 24 hours (was 300 = 5 minutes)
-    "CACHE_KEY_PREFIX": "superset_",
+    "CACHE_DEFAULT_TIMEOUT": 3600,  # 1 hour (reduced from 24 hours for fresher data)
+    "CACHE_KEY_PREFIX": CACHE_KEY_PREFIX,
     "CACHE_REDIS_HOST": os.getenv("REDIS_HOST", "localhost"),
     "CACHE_REDIS_PORT": int(os.getenv("REDIS_PORT", "6379")),
 }
@@ -1042,15 +1052,18 @@ redis_db = os.getenv("REDIS_DB")
 if redis_db:
     CACHE_CONFIG["CACHE_REDIS_DB"] = int(redis_db)
 
-# Additional cache configs for different cache types
+# Data cache - query results
 DATA_CACHE_CONFIG = CACHE_CONFIG.copy()
-DATA_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 86400  # 24 hours for data
+DATA_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 3*3600  # 3 hour (reduced from 24 hours)
 
+# Explore form data cache - saved explorations
 EXPLORE_FORM_DATA_CACHE_CONFIG = CACHE_CONFIG.copy()
-EXPLORE_FORM_DATA_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 86400  # 24 hours for form data
+EXPLORE_FORM_DATA_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 6*3600  # 6 hours (reduced from 24 hours)
 
+# Filter state cache - saved dashboard filters
 FILTER_STATE_CACHE_CONFIG = CACHE_CONFIG.copy()
-FILTER_STATE_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 86400  # 24 hours for filter state
+FILTER_STATE_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 1800  # 30 minutes (reduced from 24 hours)
+FILTER_STATE_CACHE_CONFIG["REFRESH_TIMEOUT_ON_RETRIEVAL"] = True  # Reset timeout when accessed
 
 # ========================
 # NATIVE FILTERS OPTIMIZATION
@@ -1357,22 +1370,19 @@ CELERY_CONFIG = CeleryConfig
 #
 # NOTE: Both web server and workers MUST use the same config file and Redis instance!
 
-CACHE_CONFIG = {
-    "CACHE_TYPE": "RedisCache",
-    "CACHE_DEFAULT_TIMEOUT": 3600,  # Increased from 600 to 3600 seconds (1 hour)
-    "CACHE_KEY_PREFIX": "superset_local_",
-    "CACHE_REDIS_HOST": REDIS_HOST,
-    "CACHE_REDIS_PORT": REDIS_PORT,
-    "CACHE_REDIS_DB": "1",
-}
-DATA_CACHE_CONFIG = CACHE_CONFIG
+# ========================
+# CACHE CONFIGURATION - REMOVED DUPLICATES
+# ========================
+# NOTE: CACHE_CONFIG, DATA_CACHE_CONFIG, FILTER_STATE_CACHE_CONFIG, and EXPLORE_FORM_DATA_CACHE_CONFIG
+# are already defined above with optimized timeouts (lines 1026-1058).
+# The duplicate definitions here have been removed to avoid confusion.
 
 # ========================
-# CHART DATA PERFORMANCE - AGGRESSIVE CACHING
+# CHART DATA PERFORMANCE - OPTIMIZED
 # ========================
-# Increase chart data query timeouts and caching for FAST iframe loads
-CHART_DATA_CACHE_TIMEOUT = 86400    # Chart data cache for 24 hours (was 2 hours)
-RESULTS_BACKEND_TIMEOUT = 2400      # Results backend timeout (40 minutes, was 10)
+# Reduced chart data caching for fresher data
+CHART_DATA_CACHE_TIMEOUT = 3*3600     # Chart data cache for 3 hour (reduced from 24 hours)
+RESULTS_BACKEND_TIMEOUT = 2400      # Results backend timeout (40 minutes)
 
 # ========================
 # SQL LAB RESULTS BACKEND (for async query results storage)
@@ -1405,29 +1415,24 @@ RESULTS_BACKEND = RedisCache(
 
 # Enable MessagePack for faster serialization (KVRocks supports binary data)
 RESULTS_BACKEND_USE_MSGPACK = True
-EXPLORE_FORM_DATA_CACHE_CONFIG = {
-    "CACHE_TYPE": "RedisCache", 
-    "CACHE_DEFAULT_TIMEOUT": 86400,  # Form data cache for 24 hours (was 2 hours)
-    "CACHE_KEY_PREFIX": "form_data_",
-    "CACHE_REDIS_HOST": REDIS_HOST,
-    "CACHE_REDIS_PORT": REDIS_PORT,
-    "CACHE_REDIS_DB": "1",
-}
 
-# Additional caching for faster dashboard loads
+# NOTE: EXPLORE_FORM_DATA_CACHE_CONFIG is already defined above with optimized timeout (2 hours)
+# Duplicate definition removed to avoid confusion
+
+# Additional caching for faster dashboard loads - OPTIMIZED
 THUMBNAIL_CACHE_CONFIG = {
     "CACHE_TYPE": "RedisCache",
-    "CACHE_DEFAULT_TIMEOUT": 86400,  # 24 hours for thumbnails
+    "CACHE_DEFAULT_TIMEOUT": 3*7200,  # 2*3 hours for thumbnails (reduced from 24 hours)
     "CACHE_KEY_PREFIX": "thumbnail_",
     "CACHE_REDIS_HOST": REDIS_HOST,
     "CACHE_REDIS_PORT": REDIS_PORT,
     "CACHE_REDIS_DB": "1",
 }
 
-# Metadata cache for faster loads
+# Metadata cache for faster loads - OPTIMIZED
 METADATA_CACHE_CONFIG = {
     "CACHE_TYPE": "RedisCache",
-    "CACHE_DEFAULT_TIMEOUT": 86400,  # 24 hours for metadata
+    "CACHE_DEFAULT_TIMEOUT": 3*7200,  # 2 hours for metadata (reduced from 24 hours)
     "CACHE_KEY_PREFIX": "metadata_",
     "CACHE_REDIS_HOST": REDIS_HOST,
     "CACHE_REDIS_PORT": REDIS_PORT,
