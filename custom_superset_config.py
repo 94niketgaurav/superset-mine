@@ -24,32 +24,6 @@ def FLASK_APP_MUTATOR(app):
     2. Flask uses request domain instead of hardcoded domain (SERVER_NAME = None)
     3. Redirects preserve original request domain (fix_redirects_preserve_insights)
     """
-    
-    # DEBUG: Log registered routes after Flask-AppBuilder initialization
-    # DISABLED: Removed verbose route logging to reduce log noise
-    # Uncomment below if route debugging is needed
-    # @app.before_request
-    # def log_registered_routes_once():
-    #     """Log registered routes once on first request (for debugging)"""
-    #     if not hasattr(app, '_routes_logged'):
-    #         import logging
-    #         logger = logging.getLogger(__name__)
-    #         try:
-    #             routes = []
-    #             for rule in app.url_map.iter_rules():
-    #                 routes.append(f"{rule.rule} -> {rule.endpoint}")
-    #             logger.info(f"📋 Registered Flask routes ({len(routes)} total):")
-    #             # Log routes matching /superset or /welcome
-    #             relevant_routes = [r for r in routes if '/superset' in r or '/welcome' in r or '/explore' in r]
-    #             if relevant_routes:
-    #                 for route in relevant_routes[:20]:  # Limit to first 20
-    #                     logger.info(f"   {route}")
-    #             else:
-    #                 logger.warning("⚠️  No routes found matching /superset, /welcome, or /explore")
-    #             app._routes_logged = True
-    #         except Exception as e:
-    #             logger.warning(f"⚠️  Could not log routes: {e}")
-    
     # Rate limiting is disabled (RATELIMIT_ENABLED = False)
     # This prevents NOSCRIPT errors with KVRocks which doesn't support Lua scripts
     # Flask-Limiter will still be initialized but won't enforce any rate limits
@@ -91,7 +65,7 @@ def FLASK_APP_MUTATOR(app):
         """Log all incoming API requests and check for /insights prefix"""
         from flask import request
         import logging
-        
+
         path = request.path
         method = request.method
         is_api_call = '/api/' in path
@@ -187,7 +161,6 @@ def FLASK_APP_MUTATOR(app):
                             original_domain.endswith(f".{domain}") or original_domain == domain 
                             for domain in allowed_domains
                         ) if allowed_domains else False
-                        
                         # Only replace if both domains are under allowed domains (same parent domain)
                         # This ensures we only fix domain changes within the same domain family
                         if allowed_domains and redirect_is_allowed and original_is_allowed:
@@ -197,10 +170,9 @@ def FLASK_APP_MUTATOR(app):
                                 # Preserve port from redirect URL if present
                                 port = parsed.netloc.split(":")[1]
                                 new_netloc = f"{original_domain}:{port}"
-                            
                             # Use original scheme
                             new_scheme = original_scheme
-                            
+
                             # Reconstruct the URL
                             location = urlunparse((
                                 new_scheme,
@@ -240,17 +212,17 @@ def FLASK_APP_MUTATOR(app):
                 if fixed_path:
                     location = fixed_path
                     response.headers["Location"] = location
-                    logging.error(f"    Fixed malformed Location: {original_location} → {location}")
+                    logging.error(f"Fixed malformed Location: {original_location} → {location}")
                 else:
-                    logging.error(f"    Could not fix malformed Location header!")
-            
+                    logging.error(f"Could not fix malformed Location header! {original_location} {location}")
+
             # Fix relative URLs that are missing /insights
             if location.startswith("/") and not location.startswith("/insights"):
                 # Add /insights prefix
                 location = "/insights" + location
                 response.headers["Location"] = location
                 logging.debug(f"🔧 Fixed redirect: {original_location} → {location}")
-            
+
             # Fix double prefix
             if "/insights/insights/" in location:
                 location = location.replace("/insights/insights/", "/insights/")
@@ -313,10 +285,9 @@ def FLASK_APP_MUTATOR(app):
         from superset.extensions import db
         from flask import g, current_app
         import functools
-        
         # Store original method
         original_dataset_get = DatasetRestApi.get
-        
+
         @functools.wraps(original_dataset_get)
         def dataset_get_with_guest_access(self, pk: int, **kwargs):
             """
@@ -422,8 +393,6 @@ def FLASK_APP_MUTATOR(app):
 
                     if dataset_used:
                         logging.info(f"✅ [DatasetRestApi.get] Dataset {pk} is accessible to guest user via chart/dashboard")
-                        # Temporarily bypass DatasourceFilter for guest users
-                        # Save original base_filters
                         original_filters = self.base_filters.copy()
                         try:
                             # Remove DatasourceFilter temporarily
@@ -1036,7 +1005,7 @@ CACHE_KEY_PREFIX = os.getenv("CACHE_KEY_PREFIX", "superset_")
 # KVRocks Redis cache configuration
 CACHE_CONFIG = {
     "CACHE_TYPE": "RedisCache",
-    "CACHE_DEFAULT_TIMEOUT": 3600,  # 1 hour (reduced from 24 hours for fresher data)
+    "CACHE_DEFAULT_TIMEOUT": 3*3600,  # 2 hour (reduced from 24 hours for fresher data)
     "CACHE_KEY_PREFIX": CACHE_KEY_PREFIX,
     "CACHE_REDIS_HOST": os.getenv("REDIS_HOST", "localhost"),
     "CACHE_REDIS_PORT": int(os.getenv("REDIS_PORT", "6379")),
@@ -1054,15 +1023,17 @@ if redis_db:
 
 # Data cache - query results
 DATA_CACHE_CONFIG = CACHE_CONFIG.copy()
-DATA_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 3*3600  # 3 hour (reduced from 24 hours)
+DATA_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 6*3600  # 6 hours (increased from 3 hours for faster loads)
 
 # Explore form data cache - saved explorations
+# INCREASED: Users often revisit the same explorations
 EXPLORE_FORM_DATA_CACHE_CONFIG = CACHE_CONFIG.copy()
-EXPLORE_FORM_DATA_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 6*3600  # 6 hours (reduced from 24 hours)
+EXPLORE_FORM_DATA_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 12*3600  # 12 hours (increased from 6 hours)
 
 # Filter state cache - saved dashboard filters
+# Keep shorter for filter freshness, but reset on access
 FILTER_STATE_CACHE_CONFIG = CACHE_CONFIG.copy()
-FILTER_STATE_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 1800  # 30 minutes (reduced from 24 hours)
+FILTER_STATE_CACHE_CONFIG["CACHE_DEFAULT_TIMEOUT"] = 3600  # 1 hour (increased from 30 minutes)
 FILTER_STATE_CACHE_CONFIG["REFRESH_TIMEOUT_ON_RETRIEVAL"] = True  # Reset timeout when accessed
 
 # ========================
@@ -1071,6 +1042,10 @@ FILTER_STATE_CACHE_CONFIG["REFRESH_TIMEOUT_ON_RETRIEVAL"] = True  # Reset timeou
 # Speed up filter loading with aggressive caching
 NATIVE_FILTER_DEFAULT_ROW_LIMIT = 1000  # Limit filter value options
 DASHBOARD_NATIVE_FILTERS_SET_OVERFLOW_TO_SCROLLBAR = True  # Better UX for many filters
+
+# Cache filter options for faster filter loading
+# This caches the list of available filter values (e.g., department list, user list)
+NATIVE_FILTER_CACHE_TIMEOUT = 3600  # Cache filter options for 1 hour
 
 # Frontend needs to know about the URL prefix
 SUPERSET_WEBSERVER_ADDRESS = "0.0.0.0"
@@ -1245,7 +1220,7 @@ class CeleryConfig:
         # Ensure kombu uses a single connection for script operations
         "single_client": False,  # Allow multiple clients but share script cache
         # RabbitMQ-specific: heartbeat to keep connection alive
-        "heartbeat": 600,  # 10 minutes heartbeat (for RabbitMQ)
+        "heartbeat": 3*600,  # 10 minutes heartbeat (for RabbitMQ)
     }
     
     # Result backend options (same as broker for consistency)
@@ -1278,9 +1253,6 @@ class CeleryConfig:
     broker_connection_max_retries = 20  # Increased retries for unstable connections (tunnels, proxies)
     broker_connection_retry_delay = 3.0  # Wait 3 seconds between retries (increased for stability)
     
-    # Additional workaround for NOSCRIPT errors (Redis-specific)
-    # Force kombu to use a fresh connection pool that will load scripts
-    # This helps when Redis was restarted and scripts were cleared
     broker_pool_limit = 10  # Limit connection pool size
     
     # Connection timeout settings (important for RabbitMQ)
@@ -1289,7 +1261,7 @@ class CeleryConfig:
     
     # RabbitMQ-specific connection settings
     # These help with unstable connections (e.g., through tunnels, proxies, cloudflared)
-    broker_heartbeat = 600  # 10 minutes heartbeat to keep connection alive
+    broker_heartbeat = 4*600  # 10 minutes heartbeat to keep connection alive
 
     # Task rate limiting and time limits
     task_annotations = {
@@ -1297,12 +1269,12 @@ class CeleryConfig:
             "rate_limit": "100/s",
         },
         "load_chart_data_into_cache": {
-            "rate_limit": "10/s",  # Limit chart data queries
+            "rate_limit": "20/s",  # Limit chart data queries
             "soft_time_limit": 600,  # 10 minutes soft timeout
             "time_limit": 660,  # 11 minutes hard timeout
         },
         "load_explore_json_into_cache": {
-            "rate_limit": "10/s",  # Limit explore queries
+            "rate_limit": "20/s",  # Limit explore queries
             "soft_time_limit": 600,  # 10 minutes soft timeout
             "time_limit": 660,  # 11 minutes hard timeout
         },
@@ -1329,67 +1301,16 @@ class CeleryConfig:
 CELERY_CONFIG = CeleryConfig
 
 # ========================
-# HOW TO START CELERY WORKERS
-# ========================
-# Celery workers must be running separately from the web server for async queries to work.
-#
-# Option 1: Manual start (development/testing)
-#   celery --app=superset.tasks.celery_app:app worker --pool=prefork -O fair -c 4
-#
-# Option 2: Using Docker Compose
-#   Add a celery-worker service to your docker-compose.yml:
-#     celery-worker:
-#       image: your-superset-image
-#       command: celery --app=superset.tasks.celery_app:app worker --pool=prefork -O fair -c 4
-#       environment:
-#         - SUPERSET_CONFIG_PATH=/app/custom_superset_config.py
-#         - REDIS_HOST=redis
-#         - REDIS_PORT=6379
-#
-# Option 3: Using Kubernetes
-#   Deploy a separate Deployment for Celery workers with:
-#     command: ["celery", "--app=superset.tasks.celery_app:app", "worker", "--pool=prefork", "-O", "fair", "-c", "4"]
-#
-# Option 4: Using systemd (production)
-#   Create /etc/systemd/system/superset-celery-worker.service:
-#     [Unit]
-#     Description=Superset Celery Worker
-#     After=network.target redis.service
-#
-#     [Service]
-#     Type=forking
-#     User=superset
-#     WorkingDirectory=/app
-#     ExecStart=/path/to/venv/bin/celery --app=superset.tasks.celery_app:app worker --pool=prefork -O fair -c 4
-#     Restart=always
-#
-#     [Install]
-#     WantedBy=multi-user.target
-#
-# Then: systemctl enable superset-celery-worker && systemctl start superset-celery-worker
-#
-# NOTE: Both web server and workers MUST use the same config file and Redis instance!
-
-# ========================
-# CACHE CONFIGURATION - REMOVED DUPLICATES
-# ========================
-# NOTE: CACHE_CONFIG, DATA_CACHE_CONFIG, FILTER_STATE_CACHE_CONFIG, and EXPLORE_FORM_DATA_CACHE_CONFIG
-# are already defined above with optimized timeouts (lines 1026-1058).
-# The duplicate definitions here have been removed to avoid confusion.
-
-# ========================
 # CHART DATA PERFORMANCE - OPTIMIZED
 # ========================
-# Reduced chart data caching for fresher data
-CHART_DATA_CACHE_TIMEOUT = 3*3600     # Chart data cache for 3 hour (reduced from 24 hours)
-RESULTS_BACKEND_TIMEOUT = 2400      # Results backend timeout (40 minutes)
+# INCREASED: For faster embedded dashboard loads, cache chart data longer
+# Chart data that doesn't change frequently can be cached for better performance
+CHART_DATA_CACHE_TIMEOUT = 6*3600     # Chart data cache for 6 hours (increased from 4 hours)
+RESULTS_BACKEND_TIMEOUT = 3600      # Results backend timeout (1 hour, increased from 40 minutes)
 
 # ========================
 # SQL LAB RESULTS BACKEND (for async query results storage)
 # ========================
-# This is used to store SQL Lab query results when using async execution
-# CRITICAL: This is separate from Celery's result_backend
-# KVRocks works fine for this as it only needs simple key-value operations (no Lua scripts)
 RESULTS_BACKEND_CONFIG = {
     "CACHE_TYPE": "RedisCache",
     "CACHE_DEFAULT_TIMEOUT": RESULTS_BACKEND_TIMEOUT,
@@ -1416,24 +1337,53 @@ RESULTS_BACKEND = RedisCache(
 # Enable MessagePack for faster serialization (KVRocks supports binary data)
 RESULTS_BACKEND_USE_MSGPACK = True
 
+# Store cache keys in metadata DB for better cache invalidation
+# This allows Superset to track which cache keys are associated with which datasets
+# Enables selective cache invalidation when data changes
+STORE_CACHE_KEYS_IN_METADATA_DB = True
+
 # NOTE: EXPLORE_FORM_DATA_CACHE_CONFIG is already defined above with optimized timeout (2 hours)
 # Duplicate definition removed to avoid confusion
 
-# Additional caching for faster dashboard loads - OPTIMIZED
+# Additional caching for faster dashboard loads - OPTIMIZED FOR SPEED
+# INCREASED: Thumbnails rarely change, cache longer for faster dashboard list loads
 THUMBNAIL_CACHE_CONFIG = {
     "CACHE_TYPE": "RedisCache",
-    "CACHE_DEFAULT_TIMEOUT": 3*7200,  # 2*3 hours for thumbnails (reduced from 24 hours)
+    "CACHE_DEFAULT_TIMEOUT": 24*3600,  # 24 hours for thumbnails (increased for faster loads)
     "CACHE_KEY_PREFIX": "thumbnail_",
     "CACHE_REDIS_HOST": REDIS_HOST,
     "CACHE_REDIS_PORT": REDIS_PORT,
     "CACHE_REDIS_DB": "1",
 }
 
-# Metadata cache for faster loads - OPTIMIZED
+# Metadata cache for faster loads - OPTIMIZED FOR SPEED
+# INCREASED: Dataset/table metadata rarely changes, cache longer for faster loads
 METADATA_CACHE_CONFIG = {
     "CACHE_TYPE": "RedisCache",
-    "CACHE_DEFAULT_TIMEOUT": 3*7200,  # 2 hours for metadata (reduced from 24 hours)
+    "CACHE_DEFAULT_TIMEOUT": 12*3600,  # 12 hours for metadata (increased for faster loads)
     "CACHE_KEY_PREFIX": "metadata_",
+    "CACHE_REDIS_HOST": REDIS_HOST,
+    "CACHE_REDIS_PORT": REDIS_PORT,
+    "CACHE_REDIS_DB": "1",
+}
+
+# Dashboard metadata cache - for faster dashboard loading
+# Caches dashboard structure, chart definitions, etc.
+DASHBOARD_METADATA_CACHE_CONFIG = {
+    "CACHE_TYPE": "RedisCache",
+    "CACHE_DEFAULT_TIMEOUT": 12*3600,  # 12 hours for dashboard metadata
+    "CACHE_KEY_PREFIX": "dashboard_metadata_",
+    "CACHE_REDIS_HOST": REDIS_HOST,
+    "CACHE_REDIS_PORT": REDIS_PORT,
+    "CACHE_REDIS_DB": "1",
+}
+
+# Dataset metadata cache - for faster dataset/chart loading
+# Caches table schemas, column definitions, etc.
+DATASET_METADATA_CACHE_CONFIG = {
+    "CACHE_TYPE": "RedisCache",
+    "CACHE_DEFAULT_TIMEOUT": 12*3600,  # 12 hours for dataset metadata
+    "CACHE_KEY_PREFIX": "dataset_metadata_",
     "CACHE_REDIS_HOST": REDIS_HOST,
     "CACHE_REDIS_PORT": REDIS_PORT,
     "CACHE_REDIS_DB": "1",
@@ -1503,6 +1453,9 @@ FEATURE_FLAGS = {
     "PRESTO_EXPAND_DATA": False,  # Disable for better performance
     "CACHE_IMPERSONATION": True,  # Cache impersonation for faster auth
     "CACHE_QUERY_BY_USER": True,  # Cache queries per user for speed
+    "CACHE_DASHBOARD_QUERIES": True,  # Cache dashboard query results
+    "CACHE_CHART_QUERIES": True,  # Cache individual chart queries
+    "ENABLE_DASHBOARD_CACHE": True,  # Enable dashboard-level caching
 }
 
 
@@ -1516,14 +1469,6 @@ GLOBAL_ASYNC_QUERIES_POLLING_DELAY = int(os.getenv("GLOBAL_ASYNC_QUERIES_POLLING
 GLOBAL_ASYNC_QUERIES_TIMEOUT_MS = int(os.getenv("GLOBAL_ASYNC_QUERIES_TIMEOUT_MS", "60000"))  # 60 seconds = 60000ms
 # Timeout to detect stuck queries - if no events received at all (default: 30 seconds)
 GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS = int(os.getenv("GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS", "30000"))  # 30 seconds = 30000ms
-
-# If WebSocket server is not available, the frontend will automatically fall back to polling
-# This is normal and expected if you haven't started the superset-websocket server
-
-# WebSocket URL - CRITICAL: Must include /insights prefix if WebSocket server is behind same proxy
-# For production: Use wss:// with your domain
-# For local dev: Use ws:// with localhost (NOT 127.0.0.1) to ensure cookies are sent
-# Cookies set from localhost won't be sent to 127.0.0.1 (different origin)
 
 # If GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL is explicitly set, use it
 if os.getenv("GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL"):
@@ -1782,7 +1727,7 @@ class ProductionDecryptionAdapter(AbstractEncryptedFieldAdapter):
                 # When EncryptedType uses key.encode('latin1'), we get the original bytes back
                 decryption_key = decoded_bytes.decode('latin1')
                 is_base64 = True
-                _encryption_logger.info(
+                _encryption_logger.debug(
                     f"Detected base64-encoded key - decoded to {len(decoded_bytes)} bytes, "
                     f"converted to latin1 string (preserves all bytes)"
                 )
@@ -1794,6 +1739,7 @@ class ProductionDecryptionAdapter(AbstractEncryptedFieldAdapter):
                 decryption_key = raw_key
         
         # Log key info for debugging (without exposing full key)
+        # Changed to DEBUG level to reduce log noise - only shows when DEBUG logging is enabled
         key_source = (
             "PRODUCTION_SECRET_KEY"
             if production_key
@@ -1801,19 +1747,14 @@ class ProductionDecryptionAdapter(AbstractEncryptedFieldAdapter):
             if secret_key
             else "SUPERSET_SECRET_KEY"
         )
-        _encryption_logger.info(
+        _encryption_logger.debug(
             f"Using {key_source} for decryption "
             f"(length={len(decryption_key)}, "
             f"format={'base64' if is_base64 else 'string'}, "
             f"first_char={decryption_key[0] if decryption_key else 'N/A'}, "
             f"last_char={decryption_key[-1] if decryption_key else 'N/A'})"
         )
-        
-        # Use MultiKeyEncryptedType which tries multiple key formats
-        # This handles cases where the database was encrypted with:
-        # - Base64 string as-is
-        # - Base64 string decoded to bytes (latin1)
-        # - Raw string key
+
         return MultiKeyEncryptedType(*args, key=decryption_key, **kwargs)
 
 # Use our custom adapter for encrypted fields
@@ -1840,12 +1781,6 @@ GLOBAL_ASYNC_QUERIES_JWT_COOKIE_DOMAIN = None  # None means current domain (work
 # ASYNC QUERIES CACHE BACKEND (Redis Streams for Event Storage)
 # ========================
 # CRITICAL: This Redis connection is used for async query event streams (xrange/xadd)
-# Must use the same Redis host/port as other Redis configurations
-# KVRocks works for this but has limitations:
-# - KVRocks supports Redis Streams (xadd, xrange) - ✅ Works
-# - KVRocks does NOT support MAXLEN in XADD - ❌ Not supported
-#   Streams will grow unbounded (acceptable for async query events)
-# - KVRocks does NOT support Lua scripts - ✅ Not needed for streams
 GLOBAL_ASYNC_QUERIES_CACHE_BACKEND = {
     "CACHE_TYPE": "RedisCache",
     "CACHE_REDIS_HOST": REDIS_HOST,
@@ -1981,10 +1916,6 @@ def bootstrap_overrides(bootstrap_data):
             # Explicit port configured - use it
             ws_url = f"{protocol}://{domain}:{websocket_port_env}/insights"
         else:
-            # No explicit port or default 8080 - use same port as main app (or no port if behind proxy)
-            # In production behind reverse proxy, WebSocket runs on same port as Flask app
-            # CRITICAL: For WebSocket behind reverse proxy, don't include port (proxy handles it)
-            # The WebSocket server should be accessible on the same domain/port as the main app
             # Extract port from request if available AND it's not a default port
             if has_request_context() and ":" in request.host:
                 request_port = request.host.split(":")[1]
@@ -2013,16 +1944,6 @@ def bootstrap_overrides(bootstrap_data):
     # Add async query timeout configs to bootstrap data
     bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_TIMEOUT_MS"] = GLOBAL_ASYNC_QUERIES_TIMEOUT_MS
     bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS"] = GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS
-    
-    # Debug logs removed - uncomment for troubleshooting bootstrap configuration
-    # print("🔧 Bootstrap overrides applied (becomes bootstrapData.common.conf):")
-    # print(f"   APPLICATION_ROOT: {bootstrap_data['conf'].get('APPLICATION_ROOT')}")
-    # print(f"   SERVER_ROOT: {bootstrap_data['conf'].get('SERVER_ROOT')}")
-    # print(f"   STATIC_ASSETS_BASE_URL: {bootstrap_data['conf'].get('STATIC_ASSETS_BASE_URL')}")
-    # print(f"   GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL: {bootstrap_data['conf'].get('GLOBAL_ASYNC_QUERIES_WEBSOCKET_URL')}")
-    # print(f"   GLOBAL_ASYNC_QUERIES_TIMEOUT_MS: {GLOBAL_ASYNC_QUERIES_TIMEOUT_MS}")
-    # print(f"   GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS: {GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS}")
-    
     return bootstrap_data
 
 COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
@@ -2082,11 +2003,6 @@ FAB_ADD_SECURITY_PERMISSION_VIEW = False
 FAB_ADD_SECURITY_PERMISSION_VIEWS_VIEW = False 
 FAB_ADD_SECURITY_VIEW_MENU_VIEW = False
 
-# Accept any domain under okjeeves.tech
-# This allows the app to work with multiple subdomains like test7.okjeeves.tech, insights.okjeeves.tech, etc.
-# NOTE: This is used for redirect domain preservation, NOT for domain sharding
-# Domain sharding is disabled by default, so the frontend will use window.location.hostname directly
-# CRITICAL: Use parent domain, not specific subdomain, to allow all subdomains
 SUPERSET_WEBSERVER_DOMAINS = {"okjeeves.tech"}
 
 PREFERRED_URL_SCHEME = os.getenv("PREFERRED_URL_SCHEME", "http")
@@ -2124,13 +2040,8 @@ logging.getLogger("flask_appbuilder.api").setLevel(logging.WARNING)  # Suppress 
 logging.getLogger("flask_appbuilder.baseviews").setLevel(logging.WARNING)  # Suppress "Registering route" INFO logs
 logging.getLogger("flask_appbuilder.base").setLevel(logging.WARNING)  # Suppress "Registering class" INFO logs
 
-# Suppress parsedatetime DEBUG logs (date/time parsing library used for time range filters)
-# These logs are verbose and not useful for production
 logging.getLogger("parsedatetime").setLevel(logging.WARNING)  # Suppress DEBUG logs from parsedatetime
 
-# Suppress Selenium/WebDriver errors in Celery logs (thumbnail generation)
-# These errors occur when Firefox/geckodriver is not available in the container
-# They don't affect async queries functionality - thumbnails are optional
 logging.getLogger("selenium").setLevel(logging.ERROR)  # Only show ERROR, suppress WARNING
 logging.getLogger("superset.utils.webdriver").setLevel(logging.ERROR)  # Suppress WebDriver warnings
 logging.getLogger("superset.utils.screenshots").setLevel(logging.ERROR)  # Suppress screenshot warnings

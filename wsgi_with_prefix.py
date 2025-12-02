@@ -1,11 +1,11 @@
 import os
-import logging
 import time
 import hashlib
 from datetime import datetime, timedelta
 from email.utils import formatdate
 from superset.app import create_app
-
+import logging
+logger = logging.getLogger(__name__)
 # Set SUPERSET_CONFIG environment variable for backward compatibility
 os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
 
@@ -207,10 +207,6 @@ try:
 except ImportError as e:
     logger.error(f"❌ Could not import {superset_config_module}: {e}")
 
-# ProxyFix is already applied by Superset's initialization if ENABLE_PROXY_FIX is True
-# Superset's configure_middlewares() applies ProxyFix using PROXY_FIX_CONFIG from our config
-# So we don't need to apply it again here - Superset handles it automatically
-# We just verify that it's configured correctly
 if app.config.get("ENABLE_PROXY_FIX", True):
     proxy_fix_config = app.config.get("PROXY_FIX_CONFIG", {})
     logger.info(f"✅ ProxyFix is enabled via Superset initialization with config: {proxy_fix_config}")
@@ -225,9 +221,6 @@ elif os.path.exists('superset/static'):
 
 
 if static_folder_path:
-    # First wrap with SharedDataMiddleware
-    # Note: This handles /static/... paths that come through Flask app
-    # The serve_static_files wrapper handles /insights/static/... paths with better caching
     app = SharedDataMiddleware(app, {'/static': static_folder_path}, cache=True, cache_timeout=3600)
     
     # Then wrap with double static fix (this runs after SharedDataMiddleware, fixing PATH_INFO)
@@ -267,13 +260,7 @@ class InsightsRedirectMiddleware:
         x_forwarded_host = environ.get('HTTP_X_FORWARDED_HOST', 'N/A')
 
         if '/superset/' in path or '/explore/' in path or '/api/' in path or path == '/welcome/' or path.endswith('/welcome/'):
-            import logging
-            logger = logging.getLogger(__name__)
-            # logger.info(
-            #     f"🔍 InsightsRedirectMiddleware: {request_method} {path} "
-            #     f"(SCRIPT_NAME={script_name}, HTTP_HOST={http_host}, "
-            #     f"HTTP_X_FORWARDED_HOST={x_forwarded_host})"
-            # )
+          pass
         
         def custom_start_response(status, response_headers, exc_info=None):
             # Fix ALL redirect headers to ALWAYS include /insights prefix
@@ -313,15 +300,7 @@ class InsightsRedirectMiddleware:
         
         if not environ.get('HTTP_HOST'):
             environ['HTTP_HOST'] = environ.get('HTTP_X_FORWARDED_HOST', 'localhost:8088')
-        
-        # DEBUG: Log route matching attempt for production debugging
-        if '/superset/' in path or path.endswith('/welcome/'):
-            import logging
-            logger = logging.getLogger(__name__)
-            # logger.debug(
-            #     f"🔍 Attempting route match: PATH_INFO={path}, SCRIPT_NAME={environ.get('SCRIPT_NAME')}"
-            # )
-        
+
         return self.app(environ, custom_start_response)
 
 # ENABLE the redirect middleware to fix Cloudflare routing issues
