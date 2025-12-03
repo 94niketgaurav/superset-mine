@@ -283,10 +283,7 @@ class ChartDataRestApi(ChartRestApi):
             try:
                 result = command.run(force_cached=True)
                 if result is not None:
-                    logger.info(
-                        f"✅ [Chart API] Returning cached data synchronously "
-                        f"for chart_id={chart_id} (cache hit)"
-                    )
+                    # Cache hit - log removed to reduce noise
                     return self._send_chart_response(result)
             except ChartDataCacheLoadError:
                 # Cache miss - will proceed to async/sync execution below

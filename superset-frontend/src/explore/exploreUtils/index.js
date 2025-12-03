@@ -139,17 +139,6 @@ export function getChartDataUri({ path, qs, allowDomainSharding = false }) {
     uri = uri.search(qs);
   }
   
-  // LOG: Track URL generation for debugging
-  console.log('🔗 [getChartDataUri] Generating relative path:', {
-    inputPath: path,
-    prefixedPath,
-    currentHostname: window.location.hostname,
-    currentProtocol: window.location.protocol,
-    allowDomainSharding,
-    hasQueryString: !!qs,
-    relativePath: uri.toString(),
-  });
-  
   // Return URI object with relative path (no hostname/protocol)
   // SupersetClient will construct the full URL using window.location.hostname
   return uri;
