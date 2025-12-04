@@ -1044,19 +1044,15 @@ def FLASK_APP_MUTATOR(app):
                 logging.info("✅ Created Gamma role in sync_role_definitions")
             
             with app.app_context():
-                # 1. Configure Public role based on PRESERVE_PUBLIC_ROLE_PERMISSIONS setting
+                # 1. CRITICAL: Secure Public role for anonymous users
                 public_role = security_manager.get_public_role()
                 if public_role:
-                    if app.config.get("PRESERVE_PUBLIC_ROLE_PERMISSIONS", True):
-                        # Keep Public role permissions as set in Superset UI
-                        # Don't modify them - let admins manage via UI
-                        logging.info(f"✅ Preserved Public role permissions ({len(public_role.permissions)} permissions) - managed via Superset UI")
-                    else:
-                        # Remove all permissions from Public role (for security)
+                   
+                    if public_role.permissions:
+                        # Clear all permissions from Public role for security
                         public_role.permissions = []
                         db.session.commit()
-                        logging.info("✅ Removed all permissions from Public role (anonymous users cannot access dashboards/charts)")
-                
+                        logging.info("✅ Cleared Public role permissions (anonymous users blocked)")
                 # 2. Add drill-to-detail permissions to Gamma role (for guest users)
                 # Use dedicated function to ensure permissions are properly added
                 add_drill_permissions_to_gamma_role()
@@ -1125,16 +1121,16 @@ def FLASK_APP_MUTATOR(app):
                     # Using app.app_context() inside a before_request hook can cause issues
                     # Just use the current request context
                     
-                    # 1. Ensure Public role permissions are set correctly
+                    # 1. SECURITY: Ensure Public role has no permissions for anonymous users
                     public_role = security_manager.get_public_role()
                     if public_role:
-                        if not app.config.get("PRESERVE_PUBLIC_ROLE_PERMISSIONS", True):
-                            # Only remove permissions if configured to do so
-                            if public_role.permissions:
-                                public_role.permissions = []
-                                db.session.commit()
-                                logging.info("✅ Cleaned up Public role permissions on startup")
-                        # else: Keep permissions as set in UI
+                        # Always clear Public role permissions for anonymous user security
+                        # Guest tokens with role_name="Public" will still work if you manually
+                        # add permissions in UI after startup
+                        if public_role.permissions:
+                            public_role.permissions = []
+                            db.session.commit()
+                            logging.info("✅ Cleared Public role permissions (blocks anonymous users)")
                     
                     # 2. Ensure Gamma role has drill-to-detail permissions
                     gamma_role = security_manager.find_role("Gamma")
@@ -2082,11 +2078,11 @@ def bootstrap_overrides(bootstrap_data):
     
     if has_request_context():
         # Get domain from actual request (handles multiple domains)
-        request_host = request.host
-        request_scheme = request.scheme
+        request_host = request.host or ""
+        request_scheme = request.scheme or "http"
         
         # Extract domain from request host (remove port if present)
-        if ":" in request_host:
+        if request_host and ":" in request_host:
             domain = request_host.split(":")[0]
         else:
             domain = request_host
@@ -2099,7 +2095,7 @@ def bootstrap_overrides(bootstrap_data):
     
     # Fallback to environment variable if no request context
     if not domain:
-        domain = os.getenv("SUPERSET_WEBSERVER_DOMAIN")
+        domain = os.getenv("SUPERSET_WEBSERVER_DOMAIN") or ""
         protocol = "wss" if os.getenv("SUPERSET_WEBSERVER_PROTOCOL", "").lower() == "https" else "ws"
         
         # If domain contains a full URL, extract just the domain
@@ -2189,16 +2185,46 @@ AUTH_USER_REGISTRATION_ROLE = "Public"
 #   token = { ..., "role_name": "Gamma" }   ← Explicitly use Gamma
 #   token = { ... }                         ← No role_name = use default (Gamma)
 
-# Public role for anonymous users (NOT guest tokens)
-# Set to "Gamma" to give anonymous users the same permissions as Gamma role
-# Set to None to disable Public access (anonymous users can't view anything)
-PUBLIC_ROLE_LIKE = "Gamma"  # Copy structure from Gamma role
+# ========================
+# PUBLIC ROLE SECURITY CONFIGURATION
+# ========================
 
-# Manage Public role permissions in Superset UI
-# When True, Public role permissions are managed in Superset UI (Settings → List Roles → Public)
-# When False, Public role permissions will be REMOVED (empty) for security
-# RECOMMENDED: Set to True and manage permissions through UI
-PRESERVE_PUBLIC_ROLE_PERMISSIONS = True
+# CRITICAL: PUBLIC_ROLE_LIKE controls what permissions anonymous users get
+# Anonymous users = people visiting Superset WITHOUT logging in (no guest token)
+#
+# Set to "Gamma" → Anonymous users can see EVERYTHING (DANGEROUS! 🚨)
+# Set to None   → Anonymous users can't access anything (SECURE ✅)
+PUBLIC_ROLE_LIKE = None  # SECURE: Anonymous users have NO access
+
+# PRESERVE_PUBLIC_ROLE_PERMISSIONS controls the Public role for GUEST TOKENS
+# This is separate from anonymous users!
+#
+# When True: Public role keeps permissions you set in UI (for guest tokens with role_name="Public")
+# When False: Public role is CLEARED on startup (no guest tokens can use Public role)
+#
+# RECOMMENDED: True (allows guest tokens to use Public role, but anonymous users still blocked)
+PRESERVE_PUBLIC_ROLE_PERMISSIONS = True  # Guest tokens CAN use Public role
+
+# How it works:
+# ┌─────────────────────────────────────────────────────────────┐
+# │ Anonymous User (no login)                                   │
+# │ → Uses Public role                                          │
+# │ → PUBLIC_ROLE_LIKE = None → NO permissions                 │
+# │ → Result: Cannot access anything ✅                         │
+# └─────────────────────────────────────────────────────────────┘
+#
+# ┌─────────────────────────────────────────────────────────────┐
+# │ Guest Token WITHOUT role_name                               │
+# │ → Uses GUEST_ROLE_NAME = "Gamma"                           │
+# │ → Gets Gamma role with drill-to-detail ✅                   │
+# └─────────────────────────────────────────────────────────────┘
+#
+# ┌─────────────────────────────────────────────────────────────┐
+# │ Guest Token WITH role_name="Public"                         │
+# │ → Uses Public role from database/UI                        │
+# │ → PRESERVE_PUBLIC_ROLE_PERMISSIONS = True                  │
+# │ → Gets whatever permissions you set in UI ✅                │
+# └─────────────────────────────────────────────────────────────┘
 
 # NOTE: Public role permissions should be configured in Superset UI:
 # 1. Go to Settings → List Roles → Public
