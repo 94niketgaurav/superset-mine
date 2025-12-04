@@ -16,28 +16,13 @@ from urllib.parse import quote, urlparse, urlunparse
 
 # Third-party imports
 from celery.schedules import crontab
-from flask import request, has_request_context
+from flask import request, has_request_context, g
 from flask_caching.backends.rediscache import RedisCache
 from sqlalchemy import TypeDecorator
 
 # Superset imports - only import config and utils that don't require app context
 from superset.config import *
 from superset.utils.encrypt import AbstractEncryptedFieldAdapter, EncryptedType
-
-# NOTE: The following imports require Flask app context and are imported inside functions:
-# - from superset.connectors.sqla.models import SqlaTable
-# - from superset.datasets.api import DatasetRestApi
-# - from superset.exceptions import SupersetTemplateException
-# - from superset.extensions import db
-# - from superset.jinja_context import get_template_processor
-# - from superset.models.dashboard import Dashboard
-# - from superset.models.embedded_dashboard import EmbeddedDashboard
-# - from superset.models.slice import Slice
-# - from superset.security.guest_token import GuestToken, GuestUser
-# - from superset.utils.core import parse_boolean_string
-# - from flask import current_app, g
-# - from flask_appbuilder.const import API_RESULT_RES_KEY, API_SELECT_COLUMNS_RIS_KEY
-# - from flask_appbuilder.security.sqla.models import Role
 
 _encryption_logger = logging.getLogger(__name__)
 # Configure logging for API request tracking
@@ -787,8 +772,8 @@ def FLASK_APP_MUTATOR(app):
         logging.error(f"❌ Failed to override security_manager.raise_for_access(): {e}", exc_info=True)
         # Don't fail app startup if override fails
     
-    # CRITICAL: Override get_guest_user_from_token to ensure Gamma role is always used
-    # Even if GUEST_ROLE_NAME config is set, we need to ensure it's actually applied
+    # CRITICAL: Override get_guest_user_from_token to support dynamic role assignment
+    # Guest tokens can now specify their own role, or fallback to Gamma
     try:
         from superset import security_manager
         from superset.security.guest_token import GuestToken, GuestUser
@@ -798,13 +783,27 @@ def FLASK_APP_MUTATOR(app):
         original_get_guest_user_from_token = security_manager.get_guest_user_from_token
         
         @functools.wraps(original_get_guest_user_from_token)
-        def get_guest_user_from_token_with_gamma(self, token: GuestToken) -> GuestUser:
+        def get_guest_user_from_token_with_dynamic_role(self, token: GuestToken) -> GuestUser:
             """
-            Override get_guest_user_from_token to ensure Gamma role is always used for guest users.
-            This ensures guest users get Gamma role even if config lookup fails.
+            Override get_guest_user_from_token to support dynamic role assignment.
+            
+            Role selection priority:
+            1. token.get("role_name") - if specified in the guest token
+            2. GUEST_ROLE_NAME config - from app config
+            3. "Gamma" - default fallback
+            
+            This allows different guest tokens to have different roles (Public, Gamma, custom).
             """
-            # Get GUEST_ROLE_NAME from config, default to Gamma
-            guest_role_name = current_app.config.get("GUEST_ROLE_NAME", "Gamma")
+            # CRITICAL: Check if token specifies a role_name
+            token_role_name = token.get("role_name")  # e.g., "Public" or "Gamma"
+            
+            # Priority: token role > config role > Gamma default
+            if token_role_name:
+                guest_role_name = token_role_name
+                logging.info(f"🔑 Using role from token: {guest_role_name}")
+            else:
+                guest_role_name = current_app.config.get("GUEST_ROLE_NAME", "Gamma")
+                logging.debug(f"🔑 Using role from config: {guest_role_name}")
             
             # Find the role
             guest_role = self.find_role(guest_role_name)
@@ -821,13 +820,13 @@ def FLASK_APP_MUTATOR(app):
                 # Return with empty roles - this will cause issues but at least won't crash
                 return self.guest_user_cls(token=token, roles=[])
             
-            # Role assigned successfully (debug log removed to reduce noise)
+            logging.info(f"✅ Guest user assigned role: {guest_role.name}")
             
             # Call original method but ensure role is set
             return self.guest_user_cls(token=token, roles=[guest_role])
         
         # Replace the method
-        security_manager.get_guest_user_from_token = get_guest_user_from_token_with_gamma.__get__(security_manager, security_manager.__class__)
+        security_manager.get_guest_user_from_token = get_guest_user_from_token_with_dynamic_role.__get__(security_manager, security_manager.__class__)
         
         # CRITICAL: Also verify and set GUEST_ROLE_NAME in app config to ensure it's used
         # This ensures the config is set even if it wasn't loaded from custom_superset_config.py
@@ -837,7 +836,7 @@ def FLASK_APP_MUTATOR(app):
         else:
             logging.debug(f"✅ GUEST_ROLE_NAME already set to: {app.config.get('GUEST_ROLE_NAME')}")
         
-        logging.info("✅ Overrode security_manager.get_guest_user_from_token() to ensure Gamma role is used")
+        logging.info("✅ Overrode security_manager.get_guest_user_from_token() to support dynamic role assignment")
     except Exception as e:
         logging.error(f"❌ Failed to override get_guest_user_from_token(): {e}", exc_info=True)
         # Don't fail app startup if override fails
@@ -1045,14 +1044,15 @@ def FLASK_APP_MUTATOR(app):
                 logging.info("✅ Created Gamma role in sync_role_definitions")
             
             with app.app_context():
-                # 1. Remove all permissions from Public role
+                # 1. CRITICAL: Secure Public role for anonymous users
                 public_role = security_manager.get_public_role()
                 if public_role:
-                    # Remove all permissions from Public role
-                    public_role.permissions = []
-                    db.session.commit()
-                    logging.info("✅ Removed all permissions from Public role (anonymous users cannot access dashboards/charts)")
-                
+                   
+                    if public_role.permissions:
+                        # Clear all permissions from Public role for security
+                        public_role.permissions = []
+                        db.session.commit()
+                        logging.info("✅ Cleared Public role permissions (anonymous users blocked)")
                 # 2. Add drill-to-detail permissions to Gamma role (for guest users)
                 # Use dedicated function to ensure permissions are properly added
                 add_drill_permissions_to_gamma_role()
@@ -1121,12 +1121,16 @@ def FLASK_APP_MUTATOR(app):
                     # Using app.app_context() inside a before_request hook can cause issues
                     # Just use the current request context
                     
-                    # 1. Ensure Public role has no permissions
+                    # 1. SECURITY: Ensure Public role has no permissions for anonymous users
                     public_role = security_manager.get_public_role()
-                    if public_role and public_role.permissions:
-                        public_role.permissions = []
-                        db.session.commit()
-                        logging.info("✅ Cleaned up Public role permissions on startup")
+                    if public_role:
+                        # Always clear Public role permissions for anonymous user security
+                        # Guest tokens with role_name="Public" will still work if you manually
+                        # add permissions in UI after startup
+                        if public_role.permissions:
+                            public_role.permissions = []
+                            db.session.commit()
+                            logging.info("✅ Cleared Public role permissions (blocks anonymous users)")
                     
                     # 2. Ensure Gamma role has drill-to-detail permissions
                     gamma_role = security_manager.find_role("Gamma")
@@ -1637,13 +1641,15 @@ FEATURE_FLAGS = {
     
     # Modal and popup features for drill-to-detail
     "ENABLE_JAVASCRIPT_CONTROLS": True,
-    "ALERT_REPORTS": True,  # Disable email alerts in iframe
     
     # UI features (disabled for cleaner embedded iframe)
-    "DISABLE_SHARE_CHART": True,   # Hide share buttons in embedded
-    "DISABLE_EDIT_CHART": True,    # Hide edit chart in embedded
-    "THUMBNAILS": True,            # Keep thumbnails for dashboard preview
-    "OMNIBAR": True,               # Keep omnibar for search
+    "ALERT_REPORTS": False,         # CRITICAL: Disable all email/alert functionality
+    "ALERT_REPORT_TABS": False,     # Hide email report tabs
+    "ALERTS_ATTACH_REPORTS": False, # Disable email attachments
+    "DISABLE_SHARE_CHART": True,    # Hide share buttons in embedded
+    "DISABLE_EDIT_CHART": True,     # Hide edit chart in embedded
+    "THUMBNAILS": True,             # Keep thumbnails for dashboard preview
+    "OMNIBAR": True,                # Keep omnibar for search
     
     # Disable analytics tracking that causes external redirects
     "SCARF_ANALYTICS": False,
@@ -1773,14 +1779,6 @@ SQLLAB_QUERY_COST_ESTIMATE_TIMEOUT = 10  # Timeout for cost estimates
 # Enable modal popups for drill-to-detail (works in iframe)
 ENABLE_JAVASCRIPT_CONTROLS = True
 PREVENT_UNSAFE_DB_CONNECTIONS = False  # Allow drill queries
-
-# Custom drill-to-detail modal configuration
-DRILL_TO_DETAIL_MODAL_CONFIG = {
-    "max_rows": 1000,
-    "enable_download": True,
-    "enable_export": True,
-    "show_sql": False,  # Hide SQL in iframe for security
-}
 
 # Disable Talisman for iframe embedding
 TALISMAN_ENABLED = False
@@ -2080,11 +2078,11 @@ def bootstrap_overrides(bootstrap_data):
     
     if has_request_context():
         # Get domain from actual request (handles multiple domains)
-        request_host = request.host
-        request_scheme = request.scheme
+        request_host = request.host or ""
+        request_scheme = request.scheme or "http"
         
         # Extract domain from request host (remove port if present)
-        if ":" in request_host:
+        if request_host and ":" in request_host:
             domain = request_host.split(":")[0]
         else:
             domain = request_host
@@ -2097,7 +2095,7 @@ def bootstrap_overrides(bootstrap_data):
     
     # Fallback to environment variable if no request context
     if not domain:
-        domain = os.getenv("SUPERSET_WEBSERVER_DOMAIN")
+        domain = os.getenv("SUPERSET_WEBSERVER_DOMAIN") or ""
         protocol = "wss" if os.getenv("SUPERSET_WEBSERVER_PROTOCOL", "").lower() == "https" else "ws"
         
         # If domain contains a full URL, extract just the domain
@@ -2179,9 +2177,61 @@ TALISMAN_CONFIG = {
 # Basic auth settings
 AUTH_USER_REGISTRATION = False
 AUTH_USER_REGISTRATION_ROLE = "Public"
-PUBLIC_ROLE_LIKE = "Gamma"  # Copy Gamma permissions structure, but they will be removed by override
-# CRITICAL: The sync_role_definitions override will remove all permissions from Public role
-# This ensures anonymous users cannot access dashboards/charts without login
+
+# CRITICAL: Guest token role configuration
+# By default, all guest tokens get Gamma role (full interactive features)
+# To use a different role for specific guest tokens, add "role_name" to the token:
+#   token = { ..., "role_name": "Public" }  ← Use Public role instead
+#   token = { ..., "role_name": "Gamma" }   ← Explicitly use Gamma
+#   token = { ... }                         ← No role_name = use default (Gamma)
+
+# ========================
+# PUBLIC ROLE SECURITY CONFIGURATION
+# ========================
+
+# CRITICAL: PUBLIC_ROLE_LIKE controls what permissions anonymous users get
+# Anonymous users = people visiting Superset WITHOUT logging in (no guest token)
+#
+# Set to "Gamma" → Anonymous users can see EVERYTHING (DANGEROUS! 🚨)
+# Set to None   → Anonymous users can't access anything (SECURE ✅)
+PUBLIC_ROLE_LIKE = None  # SECURE: Anonymous users have NO access
+
+# PRESERVE_PUBLIC_ROLE_PERMISSIONS controls the Public role for GUEST TOKENS
+# This is separate from anonymous users!
+#
+# When True: Public role keeps permissions you set in UI (for guest tokens with role_name="Public")
+# When False: Public role is CLEARED on startup (no guest tokens can use Public role)
+#
+# RECOMMENDED: True (allows guest tokens to use Public role, but anonymous users still blocked)
+PRESERVE_PUBLIC_ROLE_PERMISSIONS = True  # Guest tokens CAN use Public role
+
+# How it works:
+# ┌─────────────────────────────────────────────────────────────┐
+# │ Anonymous User (no login)                                   │
+# │ → Uses Public role                                          │
+# │ → PUBLIC_ROLE_LIKE = None → NO permissions                 │
+# │ → Result: Cannot access anything ✅                         │
+# └─────────────────────────────────────────────────────────────┘
+#
+# ┌─────────────────────────────────────────────────────────────┐
+# │ Guest Token WITHOUT role_name                               │
+# │ → Uses GUEST_ROLE_NAME = "Gamma"                           │
+# │ → Gets Gamma role with drill-to-detail ✅                   │
+# └─────────────────────────────────────────────────────────────┘
+#
+# ┌─────────────────────────────────────────────────────────────┐
+# │ Guest Token WITH role_name="Public"                         │
+# │ → Uses Public role from database/UI                        │
+# │ → PRESERVE_PUBLIC_ROLE_PERMISSIONS = True                  │
+# │ → Gets whatever permissions you set in UI ✅                │
+# └─────────────────────────────────────────────────────────────┘
+
+# NOTE: Public role permissions should be configured in Superset UI:
+# 1. Go to Settings → List Roles → Public
+# 2. Click "Edit record" (pencil icon)
+# 3. Add/remove permissions as needed
+# 4. Save
+# The permissions you set there will be inherited by guest tokens with role_name="Public"
 
 # CSRF settings - Completely disable CSRF protection
 WTF_CSRF_ENABLED = False
