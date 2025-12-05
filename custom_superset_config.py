@@ -221,7 +221,8 @@ def FLASK_APP_MUTATOR(app):
         
         # Fix static file URLs in HTML response content
         # This handles cases where Flask-AppBuilder generates static URLs incorrectly
-        if response.content_type and 'text/html' in response.content_type:
+        # CRITICAL: Skip if response is in direct passthrough mode (streaming responses)
+        if response.content_type and 'text/html' in response.content_type and not response.direct_passthrough:
             try:
                 content = response.get_data(as_text=True)
                 original_content = content
@@ -772,6 +773,125 @@ def FLASK_APP_MUTATOR(app):
         logging.error(f"❌ Failed to override security_manager.raise_for_access(): {e}", exc_info=True)
         # Don't fail app startup if override fails
     
+    # CRITICAL: Override SecurityRestApi.guest_token() to pass role_name from request
+    # This allows the REST API endpoint to accept and use role_name
+    try:
+        from superset.security.api import SecurityRestApi
+        from flask import request as flask_request
+        
+        # Store original method
+        original_guest_token_endpoint = SecurityRestApi.guest_token
+        
+        @functools.wraps(original_guest_token_endpoint)
+        def guest_token_with_role_support(self):
+            """Override guest_token endpoint to support role_name in request body."""
+            from superset.security.api import guest_token_create_schema
+            from superset.exceptions import SupersetGenericErrorException
+            from superset.commands.dashboard.embedded.exceptions import EmbeddedDashboardNotFoundError
+            from marshmallow import ValidationError
+            from flask import current_app
+            
+            try:
+                # CRITICAL: Get role_name from raw request BEFORE schema validation
+                # The schema doesn't include role_name field, so it gets stripped during load()
+                raw_request_data = flask_request.json or {}
+                role_name = raw_request_data.get("role_name")  # Get BEFORE schema validation
+                
+                logging.info(f"🔍 REST API: Raw request has role_name='{role_name}'")
+                
+                # Now validate with schema (this will strip role_name but we already have it)
+                body = guest_token_create_schema.load(raw_request_data)
+                
+                self.appbuilder.sm.validate_guest_token_resources(body["resources"])
+                guest_token_validator_hook = current_app.config.get("GUEST_TOKEN_VALIDATOR_HOOK")
+                
+                if guest_token_validator_hook is not None:
+                    if callable(guest_token_validator_hook):
+                        if not guest_token_validator_hook(body):
+                            raise ValidationError(message="Guest token validation failed")
+                    else:
+                        raise SupersetGenericErrorException(message="Guest token validator hook not callable")
+                
+                if role_name:
+                    logging.info(f"🔑 REST API: Creating guest token with role_name='{role_name}'")
+                    token = self.appbuilder.sm.create_guest_access_token(
+                        body["user"], body["resources"], body["rls"],
+                        role_name=role_name  # ← Pass role_name!
+                    )
+                else:
+                    logging.info(f"🔑 REST API: Creating guest token with default role (no role_name in request)")
+                    token = self.appbuilder.sm.create_guest_access_token(
+                        body["user"], body["resources"], body["rls"]
+                    )
+                
+                return self.response(200, token=token)
+            except EmbeddedDashboardNotFoundError as error:
+                return self.response_400(message=error.message)
+            except ValidationError as error:
+                return self.response_400(message=error.messages)
+        
+        # Replace the method
+        SecurityRestApi.guest_token = guest_token_with_role_support
+        logging.info("✅ Overrode SecurityRestApi.guest_token() to support role_name in request body")
+    except Exception as e:
+        logging.error(f"❌ Failed to override SecurityRestApi.guest_token(): {e}", exc_info=True)
+    
+    # CRITICAL: Override create_guest_access_token to support role_name in JWT
+    # This allows tokens to specify which role to use (Public, Gamma, etc.)
+    try:
+        from superset import security_manager
+        
+        # Store original method
+        original_create_guest_access_token = security_manager.create_guest_access_token
+        
+        @functools.wraps(original_create_guest_access_token)
+        def create_guest_access_token_with_role(self, user, resources, rls, role_name=None):
+            """
+            Override create_guest_access_token to include role_name in JWT.
+            
+            Args:
+                role_name: Optional role name to use for this guest token (e.g., "Public", "Gamma")
+                          If not provided, will use GUEST_ROLE_NAME from config
+            """
+            from flask import current_app
+            import time
+            
+            secret = current_app.config["GUEST_TOKEN_JWT_SECRET"]
+            algo = current_app.config["GUEST_TOKEN_JWT_ALGO"]
+            exp_seconds = current_app.config["GUEST_TOKEN_JWT_EXP_SECONDS"]
+            audience = self._get_guest_token_jwt_audience()
+            
+            # Calculate expiration time
+            now = time.time()
+            exp = now + exp_seconds
+            
+            # Build JWT claims - include role_name if provided
+            claims = {
+                "user": user,
+                "resources": resources,
+                "rls_rules": rls,
+                # Standard JWT claims:
+                "iat": now,
+                "exp": exp,
+                "aud": audience,
+                "type": "guest",
+            }
+            
+            # CRITICAL: Add role_name to JWT if provided
+            if role_name:
+                claims["role_name"] = role_name
+                logging.info(f"🔑 Creating guest token with role_name='{role_name}'")
+            else:
+                logging.debug(f"🔑 Creating guest token with default role (no role_name in JWT)")
+            
+            return self.pyjwt_for_guest_token.encode(claims, secret, algorithm=algo)
+        
+        # Replace the method
+        security_manager.create_guest_access_token = create_guest_access_token_with_role.__get__(security_manager, security_manager.__class__)
+        logging.info("✅ Overrode create_guest_access_token() to support role_name in JWT")
+    except Exception as e:
+        logging.error(f"❌ Failed to override create_guest_access_token(): {e}", exc_info=True)
+    
     # CRITICAL: Override get_guest_user_from_token to support dynamic role assignment
     # Guest tokens can now specify their own role, or fallback to Gamma
     try:
@@ -788,41 +908,42 @@ def FLASK_APP_MUTATOR(app):
             Override get_guest_user_from_token to support dynamic role assignment.
             
             Role selection priority:
-            1. token.get("role_name") - if specified in the guest token
+            1. token.get("role_name") - if specified in the guest token (custom field)
             2. GUEST_ROLE_NAME config - from app config
             3. "Gamma" - default fallback
             
             This allows different guest tokens to have different roles (Public, Gamma, custom).
             """
-            # CRITICAL: Check if token specifies a role_name
-            token_role_name = token.get("role_name")  # e.g., "Public" or "Gamma"
+            # CRITICAL: Access token as dict to read custom role_name field
+            # GuestToken TypedDict doesn't define role_name, but JWT can contain extra fields
+            token_dict = dict(token) if isinstance(token, dict) else {}
+            token_role_name = token_dict.get("role_name")  # Custom field, not in TypedDict
             
             # Priority: token role > config role > Gamma default
             if token_role_name:
-                guest_role_name = token_role_name
-                logging.info(f"🔑 Using role from token: {guest_role_name}")
+                guest_role_name = str(token_role_name)  # Ensure it's a string
             else:
                 guest_role_name = current_app.config.get("GUEST_ROLE_NAME", "Gamma")
-                logging.debug(f"🔑 Using role from config: {guest_role_name}")
+                logging.warning(f"🔑 Using default role from config: '{guest_role_name}'")
             
-            # Find the role
+            # Find the role in database
             guest_role = self.find_role(guest_role_name)
             
             # CRITICAL: If role not found, try to find Gamma as fallback
             if not guest_role:
-                logging.warning(f"⚠️  [get_guest_user_from_token] Role '{guest_role_name}' not found, trying Gamma...")
+                logging.warning(f"⚠️  Role '{guest_role_name}' not found in database, trying Gamma...")
                 guest_role = self.find_role("Gamma")
             
             # If still not found, log error but continue (will use empty roles list)
             if not guest_role:
-                logging.error(f"❌ [get_guest_user_from_token] Neither '{guest_role_name}' nor 'Gamma' role found!")
+                logging.error(f"❌ Neither '{guest_role_name}' nor 'Gamma' role found in database!")
                 logging.error("   Guest users will not have proper permissions. Run 'superset init' to create roles.")
                 # Return with empty roles - this will cause issues but at least won't crash
                 return self.guest_user_cls(token=token, roles=[])
             
-            logging.info(f"✅ Guest user assigned role: {guest_role.name}")
+            logging.info(f"✅ Guest user assigned role: '{guest_role.name}' (has {len(guest_role.permissions)} permissions)")
             
-            # Call original method but ensure role is set
+            # Return GuestUser with the selected role
             return self.guest_user_cls(token=token, roles=[guest_role])
         
         # Replace the method
@@ -889,14 +1010,6 @@ def FLASK_APP_MUTATOR(app):
                     db.session.commit()
                     logging.info("✅ Created permission: can_samples on Datasource")
                 
-                # Permission 3: can_explore on Superset (alternative to can_drill, provides full explore access)
-                # This is required for canDrillToDetail = (canExplore || canDrill) && canDatasourceSamples
-                can_explore_pvm = security_manager.find_permission_view_menu("can_explore", "Superset")
-                if not can_explore_pvm:
-                    can_explore_pvm = security_manager.add_permission_view_menu("can_explore", "Superset")
-                    db.session.commit()
-                    logging.info("✅ Created permission: can_explore on Superset")
-                
                 # Refresh Gamma role to get latest permissions
                 db.session.refresh(gamma_role)
                 
@@ -908,10 +1021,6 @@ def FLASK_APP_MUTATOR(app):
                     if can_drill_pvm not in gamma_role.permissions:
                         gamma_role.permissions.append(can_drill_pvm)
                         permissions_added.append("can_drill on Dashboard")
-                        # Only log when actually adding permissions, not when already present
-                        # logging.info("✅ Adding can_drill on Dashboard to Gamma role")
-                    # else:
-                    #     logging.debug("✅ Gamma role already has can_drill on Dashboard")
                 else:
                     logging.warning("⚠️ can_drill on Dashboard permission not found, skipping")
                 
@@ -922,14 +1031,30 @@ def FLASK_APP_MUTATOR(app):
                         permissions_added.append("can_samples on Datasource")
                 else:
                     logging.warning("⚠️ can_samples on Datasource permission not found, skipping")
+
+                permissions_removed = []
                 
-                if can_explore_pvm:
-                    # Check if permission is already in role
-                    if can_explore_pvm not in gamma_role.permissions:
-                        gamma_role.permissions.append(can_explore_pvm)
-                        permissions_added.append("can_explore on Superset")
-                else:
-                    logging.warning("⚠️ can_explore on Superset permission not found, skipping")
+                # Remove can_explore on Superset (shows "Edit chart")
+                can_explore_pvm = security_manager.find_permission_view_menu("can_explore", "Superset")
+                if can_explore_pvm and can_explore_pvm in gamma_role.permissions:
+                    gamma_role.permissions.remove(can_explore_pvm)
+                    permissions_removed.append("can_explore on Superset")
+                
+                # Remove can_view_query on Dashboard (shows "View query")
+                can_view_query_pvm = security_manager.find_permission_view_menu("can_view_query", "Dashboard")
+                if can_view_query_pvm and can_view_query_pvm in gamma_role.permissions:
+                    gamma_role.permissions.remove(can_view_query_pvm)
+                    permissions_removed.append("can_view_query on Dashboard")
+                
+                # Remove can_view_chart_as_table on Dashboard (shows "View as table")
+                can_view_table_pvm = security_manager.find_permission_view_menu("can_view_chart_as_table", "Dashboard")
+                if can_view_table_pvm and can_view_table_pvm in gamma_role.permissions:
+                    gamma_role.permissions.remove(can_view_table_pvm)
+                    permissions_removed.append("can_view_chart_as_table on Dashboard")
+                
+                if permissions_removed:
+                    # logging.info(f"🔒 Removed permissions from Gamma role (hides menu items): {', '.join(permissions_removed)}")
+                    permissions_added.extend([f"REMOVED {p}" for p in permissions_removed])
                 
                 # Commit changes if any permissions were added
                 # Permission 4: can_read on Dataset (required for dataset metadata access)
@@ -994,7 +1119,20 @@ def FLASK_APP_MUTATOR(app):
                     logging.info("✅ Added permission: can_read on Superset to Gamma role")
                     permissions_added.append("can_read on Superset")
                 
-                if permissions_added:
+                # Permission 8: can_log on Superset (required for activity logging)
+                # This prevents "Access is Denied for: can_log on: Superset" warnings
+                can_log_superset_pvm = security_manager.find_permission_view_menu("can_log", "Superset")
+                if not can_log_superset_pvm:
+                    can_log_superset_pvm = security_manager.add_permission_view_menu("can_log", "Superset")
+                    db.session.commit()
+                    logging.info("✅ Created permission: can_log on Superset")
+                
+                if can_log_superset_pvm and can_log_superset_pvm not in gamma_role.permissions:
+                    gamma_role.permissions.append(can_log_superset_pvm)
+                    logging.info("✅ Added permission: can_log on Superset to Gamma role")
+                    permissions_added.append("can_log on Superset")
+                
+                if permissions_added or permissions_removed:
                     db.session.commit()
                     logging.info(f"✅ Successfully added drill-to-detail permissions to Gamma role: {', '.join(permissions_added)}")
                     return True
@@ -1004,11 +1142,9 @@ def FLASK_APP_MUTATOR(app):
                     has_can_drill = can_drill_pvm and can_drill_pvm in gamma_role.permissions
                     has_can_samples = can_samples_pvm and can_samples_pvm in gamma_role.permissions
                     has_can_read = can_read_dataset_pvm and can_read_dataset_pvm in gamma_role.permissions
-
                     
-                    has_can_explore = can_explore_pvm and can_explore_pvm in gamma_role.permissions
-                    # For drill-to-detail, we need: (can_explore OR can_drill) AND can_samples AND can_read
-                    has_drill_access = (has_can_explore or has_can_drill) and has_can_samples and has_can_read
+                    # We do NOT need can_explore (that shows "Edit chart" button)
+                    has_drill_access = has_can_drill and has_can_samples and has_can_read
                     if has_drill_access:
                         # Permissions already present - no need to log
                         logging.debug("✅ Gamma role already has all required drill-to-detail permissions")
@@ -1016,7 +1152,7 @@ def FLASK_APP_MUTATOR(app):
                     else:
                         logging.warning(
                             f"⚠️ Gamma role missing drill permissions: "
-                            f"can_explore={has_can_explore}, can_drill={has_can_drill}, "
+                            f"can_drill={has_can_drill}, "
                             f"can_samples={has_can_samples}, can_read={has_can_read}"
                         )
                         return False
@@ -1132,31 +1268,52 @@ def FLASK_APP_MUTATOR(app):
                             db.session.commit()
                             logging.info("✅ Cleared Public role permissions (blocks anonymous users)")
                     
-                    # 2. Ensure Gamma role has drill-to-detail permissions
+                    # 2. Ensure Gamma role has correct permissions for embedded dashboards
                     gamma_role = security_manager.find_role("Gamma")
                     if gamma_role:
                         db.session.refresh(gamma_role)
+                        
+                        # Check required permissions
                         can_drill_pvm = security_manager.find_permission_view_menu("can_drill", "Dashboard")
                         can_samples_pvm = security_manager.find_permission_view_menu("can_samples", "Datasource")
-                        can_explore_pvm = security_manager.find_permission_view_menu("can_explore", "Superset")
                         can_read_pvm = security_manager.find_permission_view_menu("can_read", "Dataset")
                         
                         has_can_drill = can_drill_pvm and can_drill_pvm in gamma_role.permissions
                         has_can_samples = can_samples_pvm and can_samples_pvm in gamma_role.permissions
-                        has_can_explore = can_explore_pvm and can_explore_pvm in gamma_role.permissions
                         has_can_read = can_read_pvm and can_read_pvm in gamma_role.permissions if can_read_pvm else False
 
-                        # For drill-to-detail, we need: (can_explore OR can_drill) AND can_samples AND can_read
-                        has_drill_access = (has_can_explore or has_can_drill) and has_can_samples and has_can_read
+                        # For drill-to-detail, we need: can_drill AND can_samples AND can_read
+                        # We do NOT need can_explore (shows unwanted menu items)
+                        has_drill_access = has_can_drill and has_can_samples and has_can_read
 
                         if not has_drill_access:
                             logging.warning(
                                 f"⚠️ Gamma role missing drill permissions: "
-                                f"can_explore={has_can_explore}, can_drill={has_can_drill}, "
+                                f"can_drill={has_can_drill}, "
                                 f"can_samples={has_can_samples}, can_read={has_can_read}"
                             )
                             add_drill_permissions_to_gamma_role()
-                    
+                        
+                        # TODO:CRITICAL: Ensure unwanted permissions are removed
+                        # remove once and then comment these out
+                        # can_explore_pvm = security_manager.find_permission_view_menu("can_explore", "Superset")
+                        # can_view_query_pvm = security_manager.find_permission_view_menu("can_view_query", "Dashboard")
+                        # can_view_table_pvm = security_manager.find_permission_view_menu("can_view_chart_as_table", "Dashboard")
+                        #
+                        # removed_any = False
+                        # if can_explore_pvm and can_explore_pvm in gamma_role.permissions:
+                        #     gamma_role.permissions.remove(can_explore_pvm)
+                        #     removed_any = True
+                        # if can_view_query_pvm and can_view_query_pvm in gamma_role.permissions:
+                        #     gamma_role.permissions.remove(can_view_query_pvm)
+                        #     removed_any = True
+                        # if can_view_table_pvm and can_view_table_pvm in gamma_role.permissions:
+                        #     gamma_role.permissions.remove(can_view_table_pvm)
+                        #     removed_any = True
+                        #
+                        # if removed_any:
+                        #     db.session.commit()
+
                     app._role_cleanup_done = True
                 except Exception as e:
                     # CRITICAL: Always rollback on any exception to prevent session issues
@@ -2178,60 +2335,9 @@ TALISMAN_CONFIG = {
 AUTH_USER_REGISTRATION = False
 AUTH_USER_REGISTRATION_ROLE = "Public"
 
-# CRITICAL: Guest token role configuration
-# By default, all guest tokens get Gamma role (full interactive features)
-# To use a different role for specific guest tokens, add "role_name" to the token:
-#   token = { ..., "role_name": "Public" }  ← Use Public role instead
-#   token = { ..., "role_name": "Gamma" }   ← Explicitly use Gamma
-#   token = { ... }                         ← No role_name = use default (Gamma)
-
-# ========================
-# PUBLIC ROLE SECURITY CONFIGURATION
-# ========================
-
-# CRITICAL: PUBLIC_ROLE_LIKE controls what permissions anonymous users get
-# Anonymous users = people visiting Superset WITHOUT logging in (no guest token)
-#
-# Set to "Gamma" → Anonymous users can see EVERYTHING (DANGEROUS! 🚨)
 # Set to None   → Anonymous users can't access anything (SECURE ✅)
 PUBLIC_ROLE_LIKE = None  # SECURE: Anonymous users have NO access
-
-# PRESERVE_PUBLIC_ROLE_PERMISSIONS controls the Public role for GUEST TOKENS
-# This is separate from anonymous users!
-#
-# When True: Public role keeps permissions you set in UI (for guest tokens with role_name="Public")
-# When False: Public role is CLEARED on startup (no guest tokens can use Public role)
-#
-# RECOMMENDED: True (allows guest tokens to use Public role, but anonymous users still blocked)
 PRESERVE_PUBLIC_ROLE_PERMISSIONS = True  # Guest tokens CAN use Public role
-
-# How it works:
-# ┌─────────────────────────────────────────────────────────────┐
-# │ Anonymous User (no login)                                   │
-# │ → Uses Public role                                          │
-# │ → PUBLIC_ROLE_LIKE = None → NO permissions                 │
-# │ → Result: Cannot access anything ✅                         │
-# └─────────────────────────────────────────────────────────────┘
-#
-# ┌─────────────────────────────────────────────────────────────┐
-# │ Guest Token WITHOUT role_name                               │
-# │ → Uses GUEST_ROLE_NAME = "Gamma"                           │
-# │ → Gets Gamma role with drill-to-detail ✅                   │
-# └─────────────────────────────────────────────────────────────┘
-#
-# ┌─────────────────────────────────────────────────────────────┐
-# │ Guest Token WITH role_name="Public"                         │
-# │ → Uses Public role from database/UI                        │
-# │ → PRESERVE_PUBLIC_ROLE_PERMISSIONS = True                  │
-# │ → Gets whatever permissions you set in UI ✅                │
-# └─────────────────────────────────────────────────────────────┘
-
-# NOTE: Public role permissions should be configured in Superset UI:
-# 1. Go to Settings → List Roles → Public
-# 2. Click "Edit record" (pencil icon)
-# 3. Add/remove permissions as needed
-# 4. Save
-# The permissions you set there will be inherited by guest tokens with role_name="Public"
 
 # CSRF settings - Completely disable CSRF protection
 WTF_CSRF_ENABLED = False
