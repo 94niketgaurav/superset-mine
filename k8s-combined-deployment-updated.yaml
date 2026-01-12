@@ -173,6 +173,16 @@ spec:
               cpu: '3'  # Increased from 1 to 2
               memory: 3Gi  # Increased from 512Mi to 2Gi
           
+          # Startup probe - gives Flask time to start before readiness/liveness checks begin
+          startupProbe:
+            httpGet:
+              path: /insights/health
+              port: 8088
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30  # Allow up to 5 minutes for startup (30 * 10 seconds)
+          
           # Health check - checks Flask app health
           livenessProbe:
             httpGet:
@@ -189,7 +199,7 @@ spec:
               port: 8088
             initialDelaySeconds: 30
             periodSeconds: 10
-            timeoutSeconds: 5
+            timeoutSeconds: 30  # Increased from 5 to 30 seconds to handle slow health checks
             failureThreshold: 3
           
           terminationMessagePath: /dev/termination-log

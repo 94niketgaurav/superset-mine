@@ -303,7 +303,15 @@ export const exportChart = ({
     });
     payload = formData;
   } else {
-    url = '/api/v1/chart/data';
+    // CRITICAL: Use getChartDataUri() to ensure /insights prefix is included
+    // This fixes exports from embedded dashboards that were missing the prefix
+    // Ensure the path starts with / to make it an absolute path from domain root
+    const chartDataUri = getChartDataUri({ path: '/api/v1/chart/data' });
+    url = chartDataUri.toString();
+    // Ensure URL starts with / to make it absolute from domain root (not relative to current path)
+    if (!url.startsWith('/')) {
+      url = '/' + url;
+    }
     payload = buildV1ChartDataPayload({
       formData,
       force,

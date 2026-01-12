@@ -66,9 +66,35 @@ def FLASK_APP_MUTATOR(app):
         
         path = request.path
         method = request.method
+        
+        # CRITICAL: Skip health checks immediately to avoid any overhead
+        # Health checks are too frequent and don't need logging
+        if path.endswith('/health') or path.endswith('/healthcheck') or path.endswith('/ping'):
+            return None
+        
         is_api_call = '/api/' in path
         
+        # CRITICAL: Check for guest token in headers BEFORE any path rewriting
+        # This ensures we can log it even if path rewriting happens
+        guest_token_header = request.headers.get('X-GuestToken') or request.headers.get('x-guesttoken')
+        guest_token_form = request.form.get('guest_token') if request.method == 'POST' else None
+        guest_token_present = guest_token_header or guest_token_form
+        
+        # Special logging for /api/v1/me/roles/ endpoint to debug guest token issues
+        if '/api/v1/me/roles/' in path or path.endswith('/me/roles/'):
+            logging.debug(
+                f"🔍 [ME/ROLES] {method} {path} - "
+                f"Guest Token: {'present' if guest_token_header else 'MISSING'}"
+            )
+        
         if is_api_call:
+            # Log chart/data API calls (simplified)
+            if '/chart/data' in path:
+                logging.debug(
+                    f"📊 [Chart Data] {method} {path} - "
+                    f"Guest Token: {'present' if guest_token_present else 'missing'}"
+                )
+            
             # Check if /insights prefix is present in the full URL or script_root
             # When APPLICATION_ROOT is set, request.path is relative to the root,
             # so we need to check request.script_root or the full URL
@@ -77,11 +103,21 @@ def FLASK_APP_MUTATOR(app):
             has_insights = '/insights' in full_url or script_root == '/insights'
             
             if not has_insights:
-                # Log missing /insights prefix - use logging instead of print for better control
-                logging.warning(
-                    f"❌ INCOMING API REQUEST MISSING /insights PREFIX: "
-                    f"{method} {path} (Full URL: {full_url}, Script Root: {script_root}, Referer: {request.referrer or 'N/A'})"
-                )
+                # CRITICAL: Rewrite API paths missing /insights prefix internally (don't redirect)
+                # This fixes exports from embedded dashboards that use /api/v1/chart/data directly
+                # Safety check: Only rewrite if path starts with /api/ AND doesn't already have /insights
+                # We rewrite internally instead of redirecting to preserve guest_token in form data
+                if path.startswith('/api/') and '/insights' not in path:
+                    new_path = f'/insights{path}'
+                    
+                    # Rewrite the request path internally - this preserves POST data and guest_token
+                    # CRITICAL: Headers are preserved automatically, so X-GuestToken will still be available
+                    request.environ['PATH_INFO'] = new_path
+                    request.path = new_path
+                    logging.debug(f"🔄 [PATH REWRITE] {path} → {new_path}")
+                else:
+                    # Log missing /insights prefix
+                    logging.debug(f"❌ [MISSING PREFIX] {method} {path}")
     
     @app.after_request
     def fix_redirects_preserve_insights(response):
@@ -94,6 +130,71 @@ def FLASK_APP_MUTATOR(app):
         # Browsers don't allow redirects on preflight requests
         if request.method == 'OPTIONS':
             return response
+        
+        # CRITICAL: Log authentication failures for /me/roles/ endpoint
+        if request.path and ('/api/v1/me/roles/' in request.path or request.path.endswith('/me/roles/')):
+            from flask import g
+            guest_token_header = request.headers.get('X-GuestToken') or request.headers.get('x-guesttoken')
+            guest_token_form = request.form.get('guest_token') if request.method == 'POST' else None
+            
+            if response.status_code == 401:
+                logging.error(
+                    f"❌ [ME/ROLES] 401 - "
+                    f"Guest Token: {'present' if guest_token_header else 'MISSING'}"
+                )
+            else:
+                logging.debug(f"✅ [ME/ROLES] {response.status_code}")
+        
+        # Log chart/data responses (simplified)
+        if request.path and ('/api/v1/chart/data' in request.path or '/chart/data' in request.path):
+            # Only log non-200 responses
+            if response.status_code != 200:
+                logging.warning(
+                    f"📤 [Chart Response] {request.method} {request.path} - "
+                    f"Status: {response.status_code}, "
+                    f"Content-Type: {response.content_type or 'none'}"
+            )
+            
+            # Log authentication failures
+            if response.status_code == 401:
+                guest_token_header = request.headers.get('X-GuestToken') or request.headers.get('x-guesttoken')
+                guest_token_form = request.form.get('guest_token') if request.method == 'POST' else None
+                logging.error(
+                        f"❌ [AUTH FAILURE] 401 for chart data - "
+                        f"Guest Token Header: {'present' if guest_token_header else 'MISSING'}, "
+                        f"Guest Token Form: {'present' if guest_token_form else 'MISSING'}"
+                )
+        
+        # CRITICAL: For CSV/Excel exports, ensure proper download headers
+        # This forces download instead of opening in browser
+        if request.path and ('/api/v1/chart/data' in request.path or '/chart/data' in request.path):
+            if response.status_code == 200:
+                content_type = response.content_type or ''
+                # Check if this is an export by content type
+                if 'text/csv' in content_type or \
+                   'application/vnd.ms-excel' in content_type or \
+                   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' in content_type:
+                    # Ensure Content-Disposition is set to force download
+                    if 'Content-Disposition' not in response.headers:
+                        # Determine file extension from content type
+                        if 'csv' in content_type:
+                            ext = 'csv'
+                        elif 'excel' in content_type or 'spreadsheet' in content_type:
+                            ext = 'xlsx'
+                        else:
+                            ext = 'csv'
+                        
+                        filename = f"superset_export.{ext}"
+                        response.headers['Content-Disposition'] = f'attachment; filename="{filename}"'
+                        logging.info(f"📥 Added Content-Disposition for {ext.upper()} download")
+                    
+                    # Ensure CORS headers are present for downloads from embedded iframes
+                    origin = request.headers.get('Origin')
+                    if origin:
+                        response.headers['Access-Control-Allow-Origin'] = origin
+                        response.headers['Access-Control-Allow-Credentials'] = 'true'
+                        response.headers['Access-Control-Expose-Headers'] = 'Content-Disposition'
+                        logging.debug(f"📥 Added CORS headers for export from origin: {origin}")
         
         if response.status_code in [301, 302, 303, 307, 308]:
             location = response.headers.get("Location", "")
@@ -138,6 +239,12 @@ def FLASK_APP_MUTATOR(app):
                     parsed = urlparse(location)
                     redirect_domain = parsed.netloc.split(":")[0]  # Remove port if present
                     
+                    # CRITICAL: Always fix the path to include /insights prefix if missing
+                    fixed_path = parsed.path
+                    if fixed_path.startswith("/") and not fixed_path.startswith("/insights"):
+                        fixed_path = "/insights" + fixed_path
+                        logging.info(f"🔧 Added /insights prefix to absolute URL: {location} → {fixed_path}")
+                    
                     # Check if redirect domain is different from original domain
                     # and if it's one of the allowed domains (okjeeves.tech subdomain)
                     if redirect_domain != original_domain and original_domain:
@@ -163,12 +270,36 @@ def FLASK_APP_MUTATOR(app):
                             location = urlunparse((
                                 new_scheme,
                                 new_netloc,
-                                parsed.path,
+                                fixed_path,
                                 parsed.params,
                                 parsed.query,
                                 parsed.fragment
                             ))
-                            logging.warning(f"🔧 Fixed domain in redirect: {original_location} → {location} (preserved original domain: {original_domain})")
+                            logging.warning(f"🔧 Fixed domain and path in redirect: {original_location} → {location}")
+                        else:
+                            # Domain didn't need fixing, but path did
+                            if fixed_path != parsed.path:
+                                location = urlunparse((
+                                    parsed.scheme,
+                                    parsed.netloc,
+                                    fixed_path,
+                                    parsed.params,
+                                    parsed.query,
+                                    parsed.fragment
+                                ))
+                                logging.info(f"🔧 Fixed path in absolute redirect: {original_location} → {location}")
+                    else:
+                        # Same domain, but fix path if needed
+                        if fixed_path != parsed.path:
+                            location = urlunparse((
+                                parsed.scheme,
+                                parsed.netloc,
+                                fixed_path,
+                                parsed.params,
+                                parsed.query,
+                                parsed.fragment
+                            ))
+                            logging.info(f"🔧 Fixed path in redirect: {original_location} → {location}")
                 except Exception as e:
                     logging.warning(f"⚠️ Could not fix domain in redirect URL: {e}", exc_info=True)
 
@@ -177,7 +308,6 @@ def FLASK_APP_MUTATOR(app):
                 logging.error(f"    Original request: {request.method} {request.path}")
                 logging.error(f"    Request URL: {request.url}")
                 logging.error(f"    Referer: {request.referrer}")
-                logging.error(f"    Full request headers: {dict(request.headers)}")
                 # Extract the correct path from the malformed URL
 
                 patterns = [
@@ -841,8 +971,10 @@ def FLASK_APP_MUTATOR(app):
     try:
         from superset import security_manager
         
-        # Store original method
+        # Store original method - CRITICAL: Get unbound method from class, not instance
+        # This ensures we can call it properly if needed
         original_create_guest_access_token = security_manager.create_guest_access_token
+        original_class_method = getattr(security_manager.__class__, 'create_guest_access_token', None)
         
         @functools.wraps(original_create_guest_access_token)
         def create_guest_access_token_with_role(self, user, resources, rls, role_name=None):
@@ -854,43 +986,221 @@ def FLASK_APP_MUTATOR(app):
                           If not provided, will use GUEST_ROLE_NAME from config
             """
             from flask import current_app
-            import time
             
             secret = current_app.config["GUEST_TOKEN_JWT_SECRET"]
             algo = current_app.config["GUEST_TOKEN_JWT_ALGO"]
             exp_seconds = current_app.config["GUEST_TOKEN_JWT_EXP_SECONDS"]
             audience = self._get_guest_token_jwt_audience()
             
-            # Calculate expiration time
-            now = time.time()
+            # CRITICAL: Log secret details for debugging
+            # Check if secret might need base64 decoding (for compatibility with token creation service)
+            secret_preview = (secret[:10] + "...") if secret and len(str(secret)) > 10 else str(secret)[:10]
+            secret_length = len(str(secret)) if secret else 0
+            logging.info(
+                f"🔑 [TOKEN CREATE] Creating guest token:\n"
+                f"   Secret preview: '{secret_preview}'\n"
+                f"   Secret length: {secret_length} chars\n"
+                f"   Algorithm: '{algo}'\n"
+                f"   Audience: '{audience}'\n"
+                f"   Role name: '{role_name or '(default)'}'"
+            )
+            
+            # CRITICAL: Use same method as original for time calculation (allows test mocking)
+            # Note: _get_current_epoch_time is a static method, but can be called via self
+            now = self._get_current_epoch_time()
             exp = now + exp_seconds
             
-            # Build JWT claims - include role_name if provided
+            # Build JWT claims - match original exactly, then add role_name if provided
             claims = {
                 "user": user,
                 "resources": resources,
                 "rls_rules": rls,
-                # Standard JWT claims:
-                "iat": now,
-                "exp": exp,
+                # Standard JWT claims (matching original):
+                "iat": now,  # issued at
+                "exp": exp,  # expiration time
                 "aud": audience,
                 "type": "guest",
             }
             
-            # CRITICAL: Add role_name to JWT if provided
+            # CRITICAL: Add role_name to JWT if provided (this is our custom addition)
             if role_name:
                 claims["role_name"] = role_name
-                logging.info(f"🔑 Creating guest token with role_name='{role_name}'")
+                # logging.info(f"🔑 Creating guest token with role_name='{role_name}'")
             else:
-                logging.debug(f"🔑 Creating guest token with default role (no role_name in JWT)")
-            
-            return self.pyjwt_for_guest_token.encode(claims, secret, algorithm=algo)
+                # logging.debug(f"🔑 Creating guest token with default role (no role_name in JWT)")
+                pass
+            # CRITICAL: Use exact same encoding method as original
+            # Ensure we're using the same pyjwt_for_guest_token instance
+            token_bytes = self.pyjwt_for_guest_token.encode(claims, secret, algorithm=algo)
+            # logging.info(f"🔑 Token created successfully (length: {len(token_bytes)} bytes, secret_length: {secret_length})")
+            return token_bytes
         
         # Replace the method
         security_manager.create_guest_access_token = create_guest_access_token_with_role.__get__(security_manager, security_manager.__class__)
         logging.info("✅ Overrode create_guest_access_token() to support role_name in JWT")
     except Exception as e:
         logging.error(f"❌ Failed to override create_guest_access_token(): {e}", exc_info=True)
+    
+    # CRITICAL: Override parse_jwt_guest_token to add logging for debugging signature verification failures
+    try:
+        from superset import security_manager
+        from flask import current_app
+        
+        # Store original method
+        original_parse_jwt_guest_token = security_manager.parse_jwt_guest_token
+        
+        @functools.wraps(original_parse_jwt_guest_token)
+        def parse_jwt_guest_token_with_logging(self, raw_token: str) -> dict:
+            """
+            Override parse_jwt_guest_token to add logging for debugging signature verification failures.
+            This helps diagnose secret/audience mismatches.
+            """
+            secret = current_app.config["GUEST_TOKEN_JWT_SECRET"]
+            algo = current_app.config["GUEST_TOKEN_JWT_ALGO"]
+            audience = self._get_guest_token_jwt_audience()
+            
+            # Log secret and audience for debugging (only first few chars of secret for security)
+            secret_preview = (secret[:10] + "...") if secret and len(str(secret)) > 10 else str(secret)[:10]
+            logging.info(
+                f"🔍 [TOKEN VERIFY] Attempting to verify guest token:\n"
+                f"   Secret preview: '{secret_preview}'\n"
+                f"   Algorithm: '{algo}'\n"
+                f"   Expected audience: '{audience}'\n"
+                f"   Token length: {len(raw_token)} chars"
+            )
+            
+            try:
+                decoded = self.pyjwt_for_guest_token.decode(
+                    raw_token, secret, algorithms=[algo], audience=audience
+                )
+                # Extract audience from token for comparison
+                token_audience = decoded.get("aud", "N/A")
+                # logging.info(
+                #     f"✅ [TOKEN VERIFY] Token verified successfully:\n"
+                #     f"   Token audience: '{token_audience}'\n"
+                #     f"   Expected audience: '{audience}'\n"
+                #     f"   Match: {token_audience == audience}"
+                # )
+                return decoded
+            except Exception as e:
+                # Try to decode without audience verification to see if it's an audience issue
+                try:
+                    decoded_no_aud = self.pyjwt_for_guest_token.decode(
+                        raw_token, secret, algorithms=[algo], options={"verify_aud": False}
+                    )
+                    token_audience = decoded_no_aud.get("aud", "N/A")
+                    logging.error(
+                        f"❌ [TOKEN VERIFY] Signature verification failed, but token decodes without audience check:\n"
+                        f"   Error: {type(e).__name__}: {str(e)}\n"
+                        f"   Token audience: '{token_audience}'\n"
+                        f"   Expected audience: '{audience}'\n"
+                        f"   This suggests an AUDIENCE mismatch, not a secret mismatch!"
+                    )
+                except Exception as e2:
+                    logging.error(
+                        f"❌ [TOKEN VERIFY] Signature verification failed even without audience check:\n"
+                        f"   Original error: {type(e).__name__}: {str(e)}\n"
+                        f"   No-audience error: {type(e2).__name__}: {str(e2)}\n"
+                        f"   Secret preview: '{secret_preview}'\n"
+                        f"   This suggests a SECRET mismatch - token was created with a different secret!"
+                    )
+                # Re-raise the original exception
+                raise
+        
+        # Mark function as our custom override (for verification)
+        parse_jwt_guest_token_with_logging._is_custom_override = True
+        
+        # CRITICAL: Override on the CLASS, not just the instance
+        # This ensures the override persists even if Flask-AppBuilder creates new instances
+        security_manager_class = security_manager.__class__
+        original_class_method = getattr(security_manager_class, 'parse_jwt_guest_token', None)
+        
+        # Replace the method on the class
+        security_manager_class.parse_jwt_guest_token = parse_jwt_guest_token_with_logging
+        logging.info("✅ Overrode parse_jwt_guest_token() on class to add debugging logging")
+        
+        # Also override on the instance for immediate effect
+        security_manager.parse_jwt_guest_token = parse_jwt_guest_token_with_logging.__get__(security_manager, security_manager_class)
+        
+        # Verify override was applied - check for our custom marker attribute
+        try:
+            # Check if the class method has our custom attribute
+            class_method = security_manager_class.parse_jwt_guest_token
+            if hasattr(class_method, '_is_custom_override'):
+                logging.info("✅ Verified: parse_jwt_guest_token override is active on class")
+            else:
+                logging.warning(f"⚠️  parse_jwt_guest_token override may not be active on class")
+            
+            # Also check instance
+            bound_method = security_manager.parse_jwt_guest_token
+            func = bound_method.__func__ if hasattr(bound_method, '__func__') else bound_method
+            if hasattr(func, '_is_custom_override'):
+                logging.info("✅ Verified: parse_jwt_guest_token override is active on instance")
+        except Exception as e:
+            logging.warning(f"⚠️  Could not verify parse_jwt_guest_token override: {e}")
+    except Exception as e:
+        logging.error(f"❌ Failed to override parse_jwt_guest_token(): {e}", exc_info=True)
+    
+    # CRITICAL: Override get_guest_user_from_request to add logging before token parsing
+    # This helps us see if the override is being called and what's happening
+    try:
+        from superset import security_manager
+        from flask import current_app
+        
+        # Get the unbound method from the class (not the bound method from the instance)
+        security_manager_class = security_manager.__class__
+        original_get_guest_user_from_request = security_manager_class.get_guest_user_from_request
+        
+        def get_guest_user_from_request_with_logging(self, req):
+            """
+            Override get_guest_user_from_request to add logging before token parsing.
+            This helps diagnose why parse_jwt_guest_token override isn't being called.
+            """
+            from flask import current_app
+            
+            # Get token from header or form (same logic as original)
+            header_name = current_app.config.get("GUEST_TOKEN_HEADER_NAME", "X-GuestToken")
+            raw_token = req.headers.get(header_name) or req.form.get("guest_token")
+            
+            if raw_token:
+                # logging.info(
+                #     f"🔍 [GUEST REQUEST] get_guest_user_from_request called:\n"
+                #     f"   Header name: '{header_name}'\n"
+                #     f"   Token preview: {raw_token[:50]}..."
+                # )
+                pass
+            else:
+                # No token found - return None early (same as original behavior)
+                # logging.debug(f"🔍 [GUEST REQUEST] get_guest_user_from_request called but no token found")
+                return None
+            
+            # Call original unbound method with self (which will call parse_jwt_guest_token)
+            # This matches the original behavior exactly
+            try:
+                result = original_get_guest_user_from_request(self, req)
+                # if result:
+                #     logging.debug(f"✅ [GUEST REQUEST] Guest user created successfully")
+                return result
+            except Exception as e:
+                logging.error(
+                    f"❌ [GUEST REQUEST] get_guest_user_from_request failed:\n"
+                    f"   Error: {type(e).__name__}: {str(e)}\n"
+                    f"   Token preview: {raw_token[:50] if raw_token else 'N/A'}...\n"
+                    f"   This error occurred during token parsing"
+                )
+                # Re-raise to let Flask-Login handle it (it will return 401)
+                raise
+        
+        # Use functools.wraps to preserve method signature and metadata
+        get_guest_user_from_request_with_logging = functools.wraps(original_get_guest_user_from_request)(get_guest_user_from_request_with_logging)
+        
+        # Override on class only - instances will automatically use this
+        # Flask-Login's request_loader calls self.get_guest_user_from_request(request),
+        # which will use the class method automatically
+        security_manager_class.get_guest_user_from_request = get_guest_user_from_request_with_logging
+        logging.info("✅ Overrode get_guest_user_from_request() to add logging")
+    except Exception as e:
+        logging.error(f"❌ Failed to override get_guest_user_from_request(): {e}", exc_info=True)
     
     # CRITICAL: Override get_guest_user_from_token to support dynamic role assignment
     # Guest tokens can now specify their own role, or fallback to Gamma
@@ -924,7 +1234,7 @@ def FLASK_APP_MUTATOR(app):
                 guest_role_name = str(token_role_name)  # Ensure it's a string
             else:
                 guest_role_name = current_app.config.get("GUEST_ROLE_NAME", "Gamma")
-                logging.warning(f"🔑 Using default role from config: '{guest_role_name}'")
+                # logging.debug(f"🔑 Using default role from config: '{guest_role_name}'")
             
             # Find the role in database
             guest_role = self.find_role(guest_role_name)
@@ -941,7 +1251,7 @@ def FLASK_APP_MUTATOR(app):
                 # Return with empty roles - this will cause issues but at least won't crash
                 return self.guest_user_cls(token=token, roles=[])
             
-            logging.info(f"✅ Guest user assigned role: '{guest_role.name}' (has {len(guest_role.permissions)} permissions)")
+            logging.debug(f"✅ Guest user assigned role: '{guest_role.name}' (has {len(guest_role.permissions)} permissions)")
             
             # Return GuestUser with the selected role
             return self.guest_user_cls(token=token, roles=[guest_role])
@@ -1031,7 +1341,7 @@ def FLASK_APP_MUTATOR(app):
                         permissions_added.append("can_samples on Datasource")
                 else:
                     logging.warning("⚠️ can_samples on Datasource permission not found, skipping")
-
+                
                 permissions_removed = []
                 
                 # Remove can_explore on Superset (shows "Edit chart")
@@ -1094,6 +1404,19 @@ def FLASK_APP_MUTATOR(app):
                     logging.info("✅ Added permission: can_read on Chart to Gamma role")
                     permissions_added.append("can_read on Chart")
                 
+                # Permission 5b: can_write on Chart (CRITICAL: required for POST /api/v1/chart/data)
+                # The @protect() decorator checks method_permission_name which maps POST -> "write"
+                can_write_chart_pvm = security_manager.find_permission_view_menu("can_write", "Chart")
+                if not can_write_chart_pvm:
+                    can_write_chart_pvm = security_manager.add_permission_view_menu("can_write", "Chart")
+                    db.session.commit()
+                    logging.info("✅ Created permission: can_write on Chart")
+                
+                if can_write_chart_pvm and can_write_chart_pvm not in gamma_role.permissions:
+                    gamma_role.permissions.append(can_write_chart_pvm)
+                    logging.info("✅ Added permission: can_write on Chart to Gamma role")
+                    permissions_added.append("can_write on Chart")
+                
                 # Permission 6: can_read on Dashboard (required for drill-to-detail)
                 can_read_dashboard_pvm = security_manager.find_permission_view_menu("can_read", "Dashboard")
                 if not can_read_dashboard_pvm:
@@ -1105,6 +1428,18 @@ def FLASK_APP_MUTATOR(app):
                     gamma_role.permissions.append(can_read_dashboard_pvm)
                     logging.info("✅ Added permission: can_read on Dashboard to Gamma role")
                     permissions_added.append("can_read on Dashboard")
+                
+                # Permission 6b: can_write on Dashboard (required for POST requests to dashboard endpoints)
+                can_write_dashboard_pvm = security_manager.find_permission_view_menu("can_write", "Dashboard")
+                if not can_write_dashboard_pvm:
+                    can_write_dashboard_pvm = security_manager.add_permission_view_menu("can_write", "Dashboard")
+                    db.session.commit()
+                    logging.info("✅ Created permission: can_write on Dashboard")
+                
+                if can_write_dashboard_pvm and can_write_dashboard_pvm not in gamma_role.permissions:
+                    gamma_role.permissions.append(can_write_dashboard_pvm)
+                    logging.info("✅ Added permission: can_write on Dashboard to Gamma role")
+                    permissions_added.append("can_write on Dashboard")
                 
                 # Permission 7: can_read on Superset (required for fetching datasource metadata)
                 # The fetch_datasource_metadata endpoint uses @has_access which checks can_read on Superset
@@ -1132,9 +1467,24 @@ def FLASK_APP_MUTATOR(app):
                     logging.info("✅ Added permission: can_log on Superset to Gamma role")
                     permissions_added.append("can_log on Superset")
                 
+                # Permission 9: can_csv on Superset (required for CSV/PDF export)
+                # This enables the "Download as CSV" and "Export to PDF" options in charts
+                can_csv_superset_pvm = security_manager.find_permission_view_menu("can_csv", "Superset")
+                if not can_csv_superset_pvm:
+                    can_csv_superset_pvm = security_manager.add_permission_view_menu("can_csv", "Superset")
+                    db.session.commit()
+                    logging.info("✅ Created permission: can_csv on Superset")
+                
+                if can_csv_superset_pvm and can_csv_superset_pvm not in gamma_role.permissions:
+                    gamma_role.permissions.append(can_csv_superset_pvm)
+                    logging.info("✅ Added permission: can_csv on Superset to Gamma role")
+                    permissions_added.append("can_csv on Superset")
+                
                 if permissions_added or permissions_removed:
                     db.session.commit()
                     logging.info(f"✅ Successfully added drill-to-detail permissions to Gamma role: {', '.join(permissions_added)}")
+                    if permissions_removed:
+                        logging.info(f"🔒 Removed permissions from Gamma role (hides menu items): {', '.join(permissions_removed)}")
                     return True
                 else:
                     # Verify permissions are actually in the role
@@ -1142,12 +1492,33 @@ def FLASK_APP_MUTATOR(app):
                     has_can_drill = can_drill_pvm and can_drill_pvm in gamma_role.permissions
                     has_can_samples = can_samples_pvm and can_samples_pvm in gamma_role.permissions
                     has_can_read = can_read_dataset_pvm and can_read_dataset_pvm in gamma_role.permissions
+
+                    # Check for unwanted permissions
+                    can_explore_pvm = security_manager.find_permission_view_menu("can_explore", "Superset")
+                    can_view_query_pvm = security_manager.find_permission_view_menu("can_view_query", "Dashboard")
+                    can_view_table_pvm = security_manager.find_permission_view_menu("can_view_chart_as_table", "Dashboard")
                     
+                    has_can_explore = can_explore_pvm and can_explore_pvm in gamma_role.permissions
+                    has_can_view_query = can_view_query_pvm and can_view_query_pvm in gamma_role.permissions
+                    has_can_view_table = can_view_table_pvm and can_view_table_pvm in gamma_role.permissions
+
                     # We do NOT need can_explore (that shows "Edit chart" button)
                     has_drill_access = has_can_drill and has_can_samples and has_can_read
                     if has_drill_access:
-                        # Permissions already present - no need to log
-                        logging.debug("✅ Gamma role already has all required drill-to-detail permissions")
+                        # Check if unwanted permissions are present
+                        if has_can_explore or has_can_view_query or has_can_view_table:
+                            unwanted = []
+                            if has_can_explore:
+                                unwanted.append("can_explore on Superset")
+                            if has_can_view_query:
+                                unwanted.append("can_view_query on Dashboard")
+                            if has_can_view_table:
+                                unwanted.append("can_view_chart_as_table on Dashboard")
+                            logging.warning(
+                                f"⚠️ Gamma role has unwanted permissions (may show menu items): {', '.join(unwanted)}"
+                            )
+                        else:
+                            logging.debug("✅ Gamma role has all required permissions and no unwanted ones")
                         return True
                     else:
                         logging.warning(
@@ -1183,7 +1554,6 @@ def FLASK_APP_MUTATOR(app):
                 # 1. CRITICAL: Secure Public role for anonymous users
                 public_role = security_manager.get_public_role()
                 if public_role:
-                   
                     if public_role.permissions:
                         # Clear all permissions from Public role for security
                         public_role.permissions = []
@@ -1238,17 +1608,25 @@ def FLASK_APP_MUTATOR(app):
                 logging.debug(f"⚠️ Could not get request path in ensure_role_permissions_on_startup: {path_error}")
                 return None
             
-            # CRITICAL: Skip API endpoints IMMEDIATELY - this prevents any DB operations
+            # CRITICAL: Skip health checks and API endpoints IMMEDIATELY - this prevents any DB operations
             # Flask sees /api/v1/me/ (DispatcherMiddleware strips /insights prefix)
-            if (
-                not request_path or  # Empty path - skip
-                request_path.endswith('/health') or 
-                request_path.endswith('/healthcheck') or
+            # Fast path: Check health endpoints first (most common case for health probes)
+            if not request_path:  # Empty path - skip
+                return None
+            
+            # Fast path: Check health endpoints first (most common case)
+            if (request_path.endswith('/health') or 
+                request_path.endswith('/healthcheck') or 
                 request_path.endswith('/ping') or
-                request_path.startswith('/static/') or
+                request_path == '/health' or
+                request_path == '/healthcheck' or
+                request_path == '/ping'):
+                return None
+            
+            # Skip static files and API endpoints
+            if (request_path.startswith('/static/') or 
                 request_path.startswith('/api/') or  # This catches /api/v1/me/ after /insights is stripped
-                request_path.startswith('/insights/api/')  # Backup check in case /insights isn't stripped
-            ):
+                request_path.startswith('/insights/api/')):  # Backup check in case /insights isn't stripped
                 return None
             
             if not getattr(app, '_role_cleanup_done', False):
@@ -1313,7 +1691,7 @@ def FLASK_APP_MUTATOR(app):
                         #
                         # if removed_any:
                         #     db.session.commit()
-
+                    
                     app._role_cleanup_done = True
                 except Exception as e:
                     # CRITICAL: Always rollback on any exception to prevent session issues
@@ -1692,7 +2070,18 @@ CELERY_CONFIG = CeleryConfig
 # INCREASED: For faster embedded dashboard loads, cache chart data longer
 # Chart data that doesn't change frequently can be cached for better performance
 CHART_DATA_CACHE_TIMEOUT = 6*3600     # Chart data cache for 6 hours (increased from 4 hours)
-RESULTS_BACKEND_TIMEOUT = 3600      # Results backend timeout (1 hour, increased from 40 minutes)
+RESULTS_BACKEND_TIMEOUT = os.getenv(
+    "RESULTS_BACKEND_TIMEOUT", 3*3600
+)  # Results backend timeout (1 hour, increased from 40 minutes)
+
+# Optimize Playwright to use only headless browser (saves ~250MB disk space)
+WEBDRIVER_TYPE = "playwright"
+WEBDRIVER_OPTION_ARGS = [
+    "--disable-dev-shm-usage",  # Prevent shared memory issues
+    "--no-sandbox",  # Required in containers
+    "--disable-gpu",  # Not needed for screenshots
+    "--disable-software-rasterizer",
+]
 
 # ========================
 # SQL LAB RESULTS BACKEND (for async query results storage)
@@ -1799,14 +2188,27 @@ FEATURE_FLAGS = {
     # Modal and popup features for drill-to-detail
     "ENABLE_JAVASCRIPT_CONTROLS": True,
     
-    # UI features (disabled for cleaner embedded iframe)
-    "ALERT_REPORTS": False,         # CRITICAL: Disable all email/alert functionality
-    "ALERT_REPORT_TABS": False,     # Hide email report tabs
-    "ALERTS_ATTACH_REPORTS": False, # Disable email attachments
+    # UI features
+    "ALERT_REPORTS": True,          # Enable Reports & Alerts (scheduled emails/dashboards)
+    "ALERT_REPORT_TABS": True,      # Show email report tabs
+    "ALERTS_ATTACH_REPORTS": True,  # Enable email attachments (requires Pillow + Selenium)
     "DISABLE_SHARE_CHART": True,    # Hide share buttons in embedded
     "DISABLE_EDIT_CHART": True,     # Hide edit chart in embedded
     "THUMBNAILS": True,             # Keep thumbnails for dashboard preview
     "OMNIBAR": True,                # Keep omnibar for search
+    
+    # =============================================
+    # EMAIL/SMTP CONFIGURATION FOR REPORTS & ALERTS
+    # =============================================
+    # REQUIRED: Configure these settings to enable email reports
+    "EMAIL_NOTIFICATIONS": True,
+    "SMTP_HOST": os.getenv("SMTP_HOST", "smtp.gmail.com"),  # Your SMTP server
+    "SMTP_STARTTLS": True,
+    "SMTP_SSL": False,
+    "SMTP_USER": os.getenv("SMTP_USER", "your-email@gmail.com"),  # Your email
+    "SMTP_PORT": int(os.getenv("SMTP_PORT", "587")),
+    "SMTP_PASSWORD": os.getenv("SMTP_PASSWORD", "your-app-password"),  # App password, not regular password
+    "SMTP_MAIL_FROM": os.getenv("SMTP_MAIL_FROM", "superset@yourcompany.com"),  # From address
     
     # Disable analytics tracking that causes external redirects
     "SCARF_ANALYTICS": False,
@@ -1883,17 +2285,21 @@ ALLOWED_ORIGINS = [origin.strip() for origin in ALLOWED_ORIGINS_STR.split(",") i
 # CRITICAL: Use a single regex pattern that matches both base domain and all subdomains
 CORS_ORIGINS = ALLOWED_ORIGINS + [
     r"https?://([a-zA-Z0-9-]+\.)*okjeeves\.tech(:?\d+)?$",   # Match okjeeves.tech and ALL subdomains (*.okjeeves.tech)
+    r"https?://([a-zA-Z0-9-]+\.)*okjeeves\.app(:?\d+)?$",    # Match okjeeves.app and ALL subdomains (*.okjeeves.app)
     r"https?://([a-zA-Z0-9-]+\.)*314ecorp\.tech(:?\d+)?$",   # Match 314ecorp.tech and ALL subdomains (*.314ecorp.tech)
+    r"https?://([a-zA-Z0-9-]+\.)*veritable\.work(:?\d+)?$",  # Match veritable.work and ALL subdomains (*.veritable.work)
     r"http://localhost(:?\d+)?$",                             # Match localhost with optional port
 ]
 
 CORS_OPTIONS = {
-    "allow_headers": "*",  # Flask-CORS accepts "*" as string for all headers
-    "expose_headers": "*", 
+    "allow_headers": ["Content-Type", "Authorization", "X-GuestToken", "X-CSRF-Token", "Accept", "Origin"],
+    "expose_headers": ["Content-Type", "X-GuestToken", "Set-Cookie"], 
     "origins": CORS_ORIGINS,  # Use list with regex patterns - Flask-CORS supports this natively
-    "supports_credentials": True,
+    "supports_credentials": True,  # CRITICAL: Allow credentials (cookies, auth headers)
     "methods": ["GET", "POST", "OPTIONS", "PUT", "DELETE", "PATCH"],
     "max_age": 6000,
+    "send_wildcard": False,  # Don't send Access-Control-Allow-Origin: * when credentials are used
+    "vary_header": True,  # Add Vary: Origin header for proper caching
 }
 
 # Security headers for iframe embedding - Allow framing from allowed origins
@@ -1946,8 +2352,28 @@ CONTENT_SECURITY_POLICY_WARNING = False
 # ========================
 # AUTH & SECURITY
 # ========================
-# Get SECRET_KEY from environment variable - use as-is from user's config
-SECRET_KEY = os.getenv("SECRET_KEY")
+# Get SECRET_KEY from environment variable
+# CRITICAL: Handle base64-encoded keys for JWT token compatibility
+# If SECRET_KEY is base64-encoded, decode it to match token creation service
+# CRITICAL: Check multiple env vars for backward compatibility
+# Priority: SECRET_KEY > SUPERSET_SECRET_KEY > PRODUCTION_SECRET_KEY
+# This ensures old pods with only SUPERSET_SECRET_KEY still work
+raw_secret_key = os.getenv("SECRET_KEY") or os.getenv("SUPERSET_SECRET_KEY") or os.getenv("PRODUCTION_SECRET_KEY")
+SECRET_KEY = raw_secret_key
+
+# Check if SECRET_KEY is base64-encoded and decode if needed
+# This ensures JWT tokens created with decoded key can be verified
+if raw_secret_key and (raw_secret_key.endswith('=') or raw_secret_key.endswith('==')):
+    try:
+        # Try to decode base64 key
+        decoded_bytes = base64.b64decode(raw_secret_key, validate=True)
+        # Use decoded bytes as string (latin1 preserves all bytes)
+        SECRET_KEY = decoded_bytes.decode('latin1')
+        logging.info(f"🔐 Decoded base64-encoded SECRET_KEY for JWT token compatibility (length: {len(decoded_bytes)} bytes)")
+    except Exception:
+        # Not valid base64, use as-is
+        SECRET_KEY = raw_secret_key
+        logging.debug(f"🔐 Using SECRET_KEY as-is (not base64-encoded)")
 
 # Helper function to extend secret to at least 32 bytes by repeating it
 def extend_secret_to_32_bytes(secret: str) -> str:
@@ -2179,7 +2605,13 @@ WEBDRIVER_BASEURL_USER_FRIENDLY = os.getenv(
     WEBDRIVER_BASEURL
 )
 # Guest token JWT audience - use same base URL as WebDriver
-GUEST_TOKEN_JWT_AUDIENCE = os.getenv("GUEST_TOKEN_JWT_AUDIENCE", WEBDRIVER_BASEURL)
+# CRITICAL: If GUEST_TOKEN_JWT_AUDIENCE env var is set, use it (allows override for token creation service compatibility)
+# Otherwise, fallback to WEBDRIVER_BASEURL or get_url_host() at runtime
+# The token creation service at demo2.okjeeves.app creates tokens with aud="http://superset:8088/"
+# So we need to either:
+# 1. Set GUEST_TOKEN_JWT_AUDIENCE="http://superset:8088/" to match token creation
+# 2. OR make token creation service use the public URL
+GUEST_TOKEN_JWT_AUDIENCE = os.getenv("GUEST_TOKEN_JWT_AUDIENCE", None)  # None = use get_url_host() at runtime
 
 FAB_ADD_SECURITY_VIEWS = True  # Required for Flask-AppBuilder security views
 SUPERSET_LOG_VIEW = True  # Required for Superset log viewing endpoint
@@ -2302,6 +2734,17 @@ def bootstrap_overrides(bootstrap_data):
     # Add async query timeout configs to bootstrap data
     bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_TIMEOUT_MS"] = GLOBAL_ASYNC_QUERIES_TIMEOUT_MS
     bootstrap_data["conf"]["GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS"] = GLOBAL_ASYNC_QUERIES_NO_ACTIVITY_TIMEOUT_MS
+    
+    # CRITICAL: Ensure guest token is always sent with ALL requests (including exports)
+    # This is especially important for proxied domains
+    bootstrap_data["conf"]["GUEST_TOKEN_AUTO_REFRESH"] = True
+    bootstrap_data["conf"]["GUEST_TOKEN_HEADER_NAME"] = GUEST_TOKEN_HEADER_NAME
+    
+    # CRITICAL: Force all API endpoints to include /insights prefix
+    # This ensures exports and other API calls use the correct URL
+    # Note: Frontend already hardcodes /insights in getChartDataUri(), so this is just for consistency
+    bootstrap_data["conf"]["SUPERSET_WEBSERVER_PREFIX"] = "/insights"
+    
     return bootstrap_data
 
 COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
@@ -2310,7 +2753,9 @@ COMMON_BOOTSTRAP_OVERRIDES_FUNC = bootstrap_overrides
 # Using Gamma role for embedded dashboards
 # Note: Gamma role has limited permissions but works for embedded dashboards
 GUEST_ROLE_NAME = "Gamma"
-GUEST_TOKEN_JWT_SECRET = SECRET_KEY
+# CRITICAL: Ensure GUEST_TOKEN_JWT_SECRET is always set, even if SECRET_KEY is None
+# Fallback to SUPERSET_SECRET_KEY for backward compatibility with old deployments
+GUEST_TOKEN_JWT_SECRET = SECRET_KEY or os.getenv("SUPERSET_SECRET_KEY") or os.getenv("PRODUCTION_SECRET_KEY")
 GUEST_TOKEN_JWT_ALGO = "HS256"
 GUEST_TOKEN_HEADER_NAME = "X-GuestToken"
 GUEST_TOKEN_JWT_EXP_SECONDS = int(os.getenv("SUPERSET_GUEST_TOKEN_JWT_EXP_SECONDS", "86400"))
@@ -2362,7 +2807,7 @@ FAB_ADD_SECURITY_PERMISSION_VIEW = False
 FAB_ADD_SECURITY_PERMISSION_VIEWS_VIEW = False 
 FAB_ADD_SECURITY_VIEW_MENU_VIEW = False
 
-SUPERSET_WEBSERVER_DOMAINS = {"okjeeves.tech"}
+SUPERSET_WEBSERVER_DOMAINS = {"okjeeves.tech", "okjeeves.app", "veritable.work"}
 
 PREFERRED_URL_SCHEME = os.getenv("PREFERRED_URL_SCHEME", "http")
 SERVER_NAME = None  # CRITICAL: None = use request domain, prevents hardcoded domain in redirects

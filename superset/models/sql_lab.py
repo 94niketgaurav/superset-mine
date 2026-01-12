@@ -444,7 +444,7 @@ class SavedQuery(
     def pop_tab_link(self) -> Markup:
         return Markup(
             f"""
-            <a href="/sqllab?savedQueryId={self.id}">
+            <a href="/insights/sqllab?savedQueryId={self.id}">
                 <i class="fa fa-link"></i>
             </a>
         """

@@ -50,7 +50,7 @@ DEFAULT_DASHBOARD_THUMBNAIL_SIZE = 800, 600
 try:
     from PIL import Image
 except ModuleNotFoundError:
-    logger.info("No PIL installation found")
+    logger.debug("No PIL installation found")
 
 if TYPE_CHECKING:
     from flask_appbuilder.security.sqla.models import User
