@@ -66,6 +66,12 @@ def FLASK_APP_MUTATOR(app):
         
         path = request.path
         method = request.method
+        
+        # CRITICAL: Skip health checks immediately to avoid any overhead
+        # Health checks are too frequent and don't need logging
+        if path.endswith('/health') or path.endswith('/healthcheck') or path.endswith('/ping'):
+            return None
+        
         is_api_call = '/api/' in path
         
         # CRITICAL: Check for guest token in headers BEFORE any path rewriting
@@ -76,37 +82,17 @@ def FLASK_APP_MUTATOR(app):
         
         # Special logging for /api/v1/me/roles/ endpoint to debug guest token issues
         if '/api/v1/me/roles/' in path or path.endswith('/me/roles/'):
-            logging.info(
-                f"🔍 [ME/ROLES DEBUG] Request to /me/roles/ endpoint:\n"
-                f"   Path: {path}\n"
-                f"   Method: {method}\n"
-                f"   Guest Token Header: {'present' if guest_token_header else 'MISSING'}\n"
-                f"   Guest Token Form: {'present' if guest_token_form else 'MISSING'}\n"
-                f"   All Headers: {dict(request.headers)}\n"
-                f"   Full URL: {request.url}\n"
-                f"   Script Root: {request.script_root or '(none)'}"
+            logging.debug(
+                f"🔍 [ME/ROLES] {method} {path} - "
+                f"Guest Token: {'present' if guest_token_header else 'MISSING'}"
             )
         
         if is_api_call:
-            # CRITICAL: Log ALL chart/data API calls for debugging exports
+            # Log chart/data API calls (simplified)
             if '/chart/data' in path:
-                csrf_token = request.form.get('csrf_token') if request.method == 'POST' else None
-                form_data = request.form.get('form_data') if request.method == 'POST' else None
-                
-                logging.info(
-                    f"📊 [EXPORT DEBUG] Chart data request received:\n"
-                    f"   Method: {method}\n"
-                    f"   Path: {path}\n"
-                    f"   Full URL: {request.url}\n"
-                    f"   Script Root: {request.script_root or '(none)'}\n"
-                    f"   Referer: {request.referrer or '(none)'}\n"
-                    f"   Origin: {request.headers.get('Origin') or '(none)'}\n"
-                    f"   Guest Token (Header): {'present' if guest_token_header else 'missing'}\n"
-                    f"   Guest Token (Form): {'present' if guest_token_form else 'missing'}\n"
-                    f"   CSRF Token: {'present' if csrf_token else 'missing'}\n"
-                    f"   Form Data: {'present' if form_data else 'missing'}\n"
-                    f"   Content-Type: {request.content_type or '(none)'}\n"
-                    f"   All Headers: {dict(request.headers)}"
+                logging.debug(
+                    f"📊 [Chart Data] {method} {path} - "
+                    f"Guest Token: {'present' if guest_token_present else 'missing'}"
                 )
             
             # Check if /insights prefix is present in the full URL or script_root
@@ -128,26 +114,10 @@ def FLASK_APP_MUTATOR(app):
                     # CRITICAL: Headers are preserved automatically, so X-GuestToken will still be available
                     request.environ['PATH_INFO'] = new_path
                     request.path = new_path
-                    logging.info(
-                        f"🔄 [PATH REWRITE] Rewriting API request path internally:\n"
-                        f"   Original: {method} {path}\n"
-                        f"   New: {method} {new_path}\n"
-                        f"   Guest Token: {'present' if guest_token_present else 'missing'}\n"
-                        f"   Full URL: {full_url}\n"
-                        f"   Script Root: {script_root}"
-                    )
+                    logging.debug(f"🔄 [PATH REWRITE] {path} → {new_path}")
                 else:
-                    # Log missing /insights prefix - use logging instead of print for better control
-                    logging.warning(
-                        f"❌ [MISSING PREFIX] INCOMING API REQUEST MISSING /insights PREFIX:\n"
-                        f"   Method: {method}\n"
-                        f"   Path: {path}\n"
-                        f"   Full URL: {full_url}\n"
-                        f"   Script Root: {script_root}\n"
-                        f"   Referer: {request.referrer or 'N/A'}\n"
-                        f"   Starts with /api/: {path.startswith('/api/')}\n"
-                        f"   Has /insights in path: {'/insights' in path}"
-                )
+                    # Log missing /insights prefix
+                    logging.debug(f"❌ [MISSING PREFIX] {method} {path}")
     
     @app.after_request
     def fix_redirects_preserve_insights(response):
@@ -169,35 +139,20 @@ def FLASK_APP_MUTATOR(app):
             
             if response.status_code == 401:
                 logging.error(
-                    f"❌ [ME/ROLES AUTH FAILURE] 401 Unauthorized for /me/roles/ endpoint:\n"
-                    f"   Path: {request.path}\n"
-                    f"   Method: {request.method}\n"
-                    f"   Full URL: {request.url}\n"
-                    f"   Referer: {request.referrer or '(none)'}\n"
-                    f"   Origin: {request.headers.get('Origin') or '(none)'}\n"
-                    f"   Guest Token (Header): {'present' if guest_token_header else 'MISSING'}\n"
-                    f"   Guest Token (Form): {'present' if guest_token_form else 'MISSING'}\n"
-                    f"   Response Data: {response.get_data(as_text=True)[:500] if hasattr(response, 'get_data') else 'N/A'}"
+                    f"❌ [ME/ROLES] 401 - "
+                    f"Guest Token: {'present' if guest_token_header else 'MISSING'}"
                 )
             else:
-                # Don't access g.user here as it may trigger lazy loading and cause errors
-                # Just log the response status
-                logging.info(
-                    f"✅ [ME/ROLES SUCCESS] /me/roles/ endpoint succeeded:\n"
-                    f"   Path: {request.path}\n"
-                    f"   Status Code: {response.status_code}"
-                )
+                logging.debug(f"✅ [ME/ROLES] {response.status_code}")
         
-        # CRITICAL: Log ALL chart/data responses for debugging exports
+        # Log chart/data responses (simplified)
         if request.path and ('/api/v1/chart/data' in request.path or '/chart/data' in request.path):
-            logging.info(
-                f"📤 [EXPORT RESPONSE] Chart data response:\n"
-                f"   Path: {request.path}\n"
-                f"   Method: {request.method}\n"
-                f"   Status Code: {response.status_code}\n"
-                f"   Content-Type: {response.content_type or '(none)'}\n"
-                f"   Headers: {dict(response.headers)}\n"
-                f"   Response Size: {len(response.get_data()) if hasattr(response, 'get_data') else 'unknown'}"
+            # Only log non-200 responses
+            if response.status_code != 200:
+                logging.warning(
+                    f"📤 [Chart Response] {request.method} {request.path} - "
+                    f"Status: {response.status_code}, "
+                    f"Content-Type: {response.content_type or 'none'}"
             )
             
             # Log authentication failures
@@ -205,16 +160,9 @@ def FLASK_APP_MUTATOR(app):
                 guest_token_header = request.headers.get('X-GuestToken') or request.headers.get('x-guesttoken')
                 guest_token_form = request.form.get('guest_token') if request.method == 'POST' else None
                 logging.error(
-                    f"❌ [AUTH FAILURE] 401 Unauthorized for chart data export:\n"
-                    f"   Path: {request.path}\n"
-                    f"   Method: {request.method}\n"
-                    f"   Full URL: {request.url}\n"
-                    f"   Referer: {request.referrer or '(none)'}\n"
-                    f"   Origin: {request.headers.get('Origin') or '(none)'}\n"
-                    f"   Guest Token (Header): {'present' if guest_token_header else 'MISSING'}\n"
-                    f"   Guest Token (Form): {'present' if guest_token_form else 'MISSING'}\n"
-                    f"   Form Keys: {list(request.form.keys()) if request.method == 'POST' else 'N/A'}\n"
-                    f"   All Headers: {dict(request.headers)}"
+                        f"❌ [AUTH FAILURE] 401 for chart data - "
+                        f"Guest Token Header: {'present' if guest_token_header else 'MISSING'}, "
+                        f"Guest Token Form: {'present' if guest_token_form else 'MISSING'}"
                 )
         
         # CRITICAL: For CSV/Excel exports, ensure proper download headers
@@ -291,6 +239,12 @@ def FLASK_APP_MUTATOR(app):
                     parsed = urlparse(location)
                     redirect_domain = parsed.netloc.split(":")[0]  # Remove port if present
                     
+                    # CRITICAL: Always fix the path to include /insights prefix if missing
+                    fixed_path = parsed.path
+                    if fixed_path.startswith("/") and not fixed_path.startswith("/insights"):
+                        fixed_path = "/insights" + fixed_path
+                        logging.info(f"🔧 Added /insights prefix to absolute URL: {location} → {fixed_path}")
+                    
                     # Check if redirect domain is different from original domain
                     # and if it's one of the allowed domains (okjeeves.tech subdomain)
                     if redirect_domain != original_domain and original_domain:
@@ -316,12 +270,36 @@ def FLASK_APP_MUTATOR(app):
                             location = urlunparse((
                                 new_scheme,
                                 new_netloc,
-                                parsed.path,
+                                fixed_path,
                                 parsed.params,
                                 parsed.query,
                                 parsed.fragment
                             ))
-                            logging.warning(f"🔧 Fixed domain in redirect: {original_location} → {location} (preserved original domain: {original_domain})")
+                            logging.warning(f"🔧 Fixed domain and path in redirect: {original_location} → {location}")
+                        else:
+                            # Domain didn't need fixing, but path did
+                            if fixed_path != parsed.path:
+                                location = urlunparse((
+                                    parsed.scheme,
+                                    parsed.netloc,
+                                    fixed_path,
+                                    parsed.params,
+                                    parsed.query,
+                                    parsed.fragment
+                                ))
+                                logging.info(f"🔧 Fixed path in absolute redirect: {original_location} → {location}")
+                    else:
+                        # Same domain, but fix path if needed
+                        if fixed_path != parsed.path:
+                            location = urlunparse((
+                                parsed.scheme,
+                                parsed.netloc,
+                                fixed_path,
+                                parsed.params,
+                                parsed.query,
+                                parsed.fragment
+                            ))
+                            logging.info(f"🔧 Fixed path in redirect: {original_location} → {location}")
                 except Exception as e:
                     logging.warning(f"⚠️ Could not fix domain in redirect URL: {e}", exc_info=True)
 
@@ -330,7 +308,6 @@ def FLASK_APP_MUTATOR(app):
                 logging.error(f"    Original request: {request.method} {request.path}")
                 logging.error(f"    Request URL: {request.url}")
                 logging.error(f"    Referer: {request.referrer}")
-                logging.error(f"    Full request headers: {dict(request.headers)}")
                 # Extract the correct path from the malformed URL
 
                 patterns = [
@@ -1048,14 +1025,14 @@ def FLASK_APP_MUTATOR(app):
             # CRITICAL: Add role_name to JWT if provided (this is our custom addition)
             if role_name:
                 claims["role_name"] = role_name
-                logging.info(f"🔑 Creating guest token with role_name='{role_name}'")
+                # logging.info(f"🔑 Creating guest token with role_name='{role_name}'")
             else:
-                logging.debug(f"🔑 Creating guest token with default role (no role_name in JWT)")
-            
+                # logging.debug(f"🔑 Creating guest token with default role (no role_name in JWT)")
+                pass
             # CRITICAL: Use exact same encoding method as original
             # Ensure we're using the same pyjwt_for_guest_token instance
             token_bytes = self.pyjwt_for_guest_token.encode(claims, secret, algorithm=algo)
-            logging.info(f"🔑 Token created successfully (length: {len(token_bytes)} bytes, secret_length: {secret_length})")
+            # logging.info(f"🔑 Token created successfully (length: {len(token_bytes)} bytes, secret_length: {secret_length})")
             return token_bytes
         
         # Replace the method
@@ -1098,12 +1075,12 @@ def FLASK_APP_MUTATOR(app):
                 )
                 # Extract audience from token for comparison
                 token_audience = decoded.get("aud", "N/A")
-                logging.info(
-                    f"✅ [TOKEN VERIFY] Token verified successfully:\n"
-                    f"   Token audience: '{token_audience}'\n"
-                    f"   Expected audience: '{audience}'\n"
-                    f"   Match: {token_audience == audience}"
-                )
+                # logging.info(
+                #     f"✅ [TOKEN VERIFY] Token verified successfully:\n"
+                #     f"   Token audience: '{token_audience}'\n"
+                #     f"   Expected audience: '{audience}'\n"
+                #     f"   Match: {token_audience == audience}"
+                # )
                 return decoded
             except Exception as e:
                 # Try to decode without audience verification to see if it's an audience issue
@@ -1186,25 +1163,23 @@ def FLASK_APP_MUTATOR(app):
             raw_token = req.headers.get(header_name) or req.form.get("guest_token")
             
             if raw_token:
-                logging.info(
-                    f"🔍 [GUEST REQUEST] get_guest_user_from_request called:\n"
-                    f"   Header name: '{header_name}'\n"
-                    f"   Token present: YES (length: {len(raw_token)} chars)\n"
-                    f"   Token preview: {raw_token[:50]}..."
-                )
+                # logging.info(
+                #     f"🔍 [GUEST REQUEST] get_guest_user_from_request called:\n"
+                #     f"   Header name: '{header_name}'\n"
+                #     f"   Token preview: {raw_token[:50]}..."
+                # )
+                pass
             else:
                 # No token found - return None early (same as original behavior)
-                logging.debug(f"🔍 [GUEST REQUEST] get_guest_user_from_request called but no token found")
+                # logging.debug(f"🔍 [GUEST REQUEST] get_guest_user_from_request called but no token found")
                 return None
             
             # Call original unbound method with self (which will call parse_jwt_guest_token)
             # This matches the original behavior exactly
             try:
                 result = original_get_guest_user_from_request(self, req)
-                if result:
-                    logging.info(f"✅ [GUEST REQUEST] Guest user created successfully")
-                else:
-                    logging.warning(f"⚠️  [GUEST REQUEST] get_guest_user_from_request returned None (token may be invalid)")
+                # if result:
+                #     logging.debug(f"✅ [GUEST REQUEST] Guest user created successfully")
                 return result
             except Exception as e:
                 logging.error(
@@ -1259,7 +1234,7 @@ def FLASK_APP_MUTATOR(app):
                 guest_role_name = str(token_role_name)  # Ensure it's a string
             else:
                 guest_role_name = current_app.config.get("GUEST_ROLE_NAME", "Gamma")
-                logging.info(f"🔑 Using default role from config: '{guest_role_name}'")
+                # logging.debug(f"🔑 Using default role from config: '{guest_role_name}'")
             
             # Find the role in database
             guest_role = self.find_role(guest_role_name)
@@ -1276,7 +1251,7 @@ def FLASK_APP_MUTATOR(app):
                 # Return with empty roles - this will cause issues but at least won't crash
                 return self.guest_user_cls(token=token, roles=[])
             
-            logging.info(f"✅ Guest user assigned role: '{guest_role.name}' (has {len(guest_role.permissions)} permissions)")
+            logging.debug(f"✅ Guest user assigned role: '{guest_role.name}' (has {len(guest_role.permissions)} permissions)")
             
             # Return GuestUser with the selected role
             return self.guest_user_cls(token=token, roles=[guest_role])
@@ -1429,6 +1404,19 @@ def FLASK_APP_MUTATOR(app):
                     logging.info("✅ Added permission: can_read on Chart to Gamma role")
                     permissions_added.append("can_read on Chart")
                 
+                # Permission 5b: can_write on Chart (CRITICAL: required for POST /api/v1/chart/data)
+                # The @protect() decorator checks method_permission_name which maps POST -> "write"
+                can_write_chart_pvm = security_manager.find_permission_view_menu("can_write", "Chart")
+                if not can_write_chart_pvm:
+                    can_write_chart_pvm = security_manager.add_permission_view_menu("can_write", "Chart")
+                    db.session.commit()
+                    logging.info("✅ Created permission: can_write on Chart")
+                
+                if can_write_chart_pvm and can_write_chart_pvm not in gamma_role.permissions:
+                    gamma_role.permissions.append(can_write_chart_pvm)
+                    logging.info("✅ Added permission: can_write on Chart to Gamma role")
+                    permissions_added.append("can_write on Chart")
+                
                 # Permission 6: can_read on Dashboard (required for drill-to-detail)
                 can_read_dashboard_pvm = security_manager.find_permission_view_menu("can_read", "Dashboard")
                 if not can_read_dashboard_pvm:
@@ -1440,6 +1428,18 @@ def FLASK_APP_MUTATOR(app):
                     gamma_role.permissions.append(can_read_dashboard_pvm)
                     logging.info("✅ Added permission: can_read on Dashboard to Gamma role")
                     permissions_added.append("can_read on Dashboard")
+                
+                # Permission 6b: can_write on Dashboard (required for POST requests to dashboard endpoints)
+                can_write_dashboard_pvm = security_manager.find_permission_view_menu("can_write", "Dashboard")
+                if not can_write_dashboard_pvm:
+                    can_write_dashboard_pvm = security_manager.add_permission_view_menu("can_write", "Dashboard")
+                    db.session.commit()
+                    logging.info("✅ Created permission: can_write on Dashboard")
+                
+                if can_write_dashboard_pvm and can_write_dashboard_pvm not in gamma_role.permissions:
+                    gamma_role.permissions.append(can_write_dashboard_pvm)
+                    logging.info("✅ Added permission: can_write on Dashboard to Gamma role")
+                    permissions_added.append("can_write on Dashboard")
                 
                 # Permission 7: can_read on Superset (required for fetching datasource metadata)
                 # The fetch_datasource_metadata endpoint uses @has_access which checks can_read on Superset
@@ -1466,6 +1466,19 @@ def FLASK_APP_MUTATOR(app):
                     gamma_role.permissions.append(can_log_superset_pvm)
                     logging.info("✅ Added permission: can_log on Superset to Gamma role")
                     permissions_added.append("can_log on Superset")
+                
+                # Permission 9: can_csv on Superset (required for CSV/PDF export)
+                # This enables the "Download as CSV" and "Export to PDF" options in charts
+                can_csv_superset_pvm = security_manager.find_permission_view_menu("can_csv", "Superset")
+                if not can_csv_superset_pvm:
+                    can_csv_superset_pvm = security_manager.add_permission_view_menu("can_csv", "Superset")
+                    db.session.commit()
+                    logging.info("✅ Created permission: can_csv on Superset")
+                
+                if can_csv_superset_pvm and can_csv_superset_pvm not in gamma_role.permissions:
+                    gamma_role.permissions.append(can_csv_superset_pvm)
+                    logging.info("✅ Added permission: can_csv on Superset to Gamma role")
+                    permissions_added.append("can_csv on Superset")
                 
                 if permissions_added or permissions_removed:
                     db.session.commit()
@@ -1595,17 +1608,25 @@ def FLASK_APP_MUTATOR(app):
                 logging.debug(f"⚠️ Could not get request path in ensure_role_permissions_on_startup: {path_error}")
                 return None
             
-            # CRITICAL: Skip API endpoints IMMEDIATELY - this prevents any DB operations
+            # CRITICAL: Skip health checks and API endpoints IMMEDIATELY - this prevents any DB operations
             # Flask sees /api/v1/me/ (DispatcherMiddleware strips /insights prefix)
-            if (
-                not request_path or  # Empty path - skip
-                request_path.endswith('/health') or 
-                request_path.endswith('/healthcheck') or
+            # Fast path: Check health endpoints first (most common case for health probes)
+            if not request_path:  # Empty path - skip
+                return None
+            
+            # Fast path: Check health endpoints first (most common case)
+            if (request_path.endswith('/health') or 
+                request_path.endswith('/healthcheck') or 
                 request_path.endswith('/ping') or
-                request_path.startswith('/static/') or
+                request_path == '/health' or
+                request_path == '/healthcheck' or
+                request_path == '/ping'):
+                return None
+            
+            # Skip static files and API endpoints
+            if (request_path.startswith('/static/') or 
                 request_path.startswith('/api/') or  # This catches /api/v1/me/ after /insights is stripped
-                request_path.startswith('/insights/api/')  # Backup check in case /insights isn't stripped
-            ):
+                request_path.startswith('/insights/api/')):  # Backup check in case /insights isn't stripped
                 return None
             
             if not getattr(app, '_role_cleanup_done', False):
@@ -2049,7 +2070,18 @@ CELERY_CONFIG = CeleryConfig
 # INCREASED: For faster embedded dashboard loads, cache chart data longer
 # Chart data that doesn't change frequently can be cached for better performance
 CHART_DATA_CACHE_TIMEOUT = 6*3600     # Chart data cache for 6 hours (increased from 4 hours)
-RESULTS_BACKEND_TIMEOUT = 3600      # Results backend timeout (1 hour, increased from 40 minutes)
+RESULTS_BACKEND_TIMEOUT = os.getenv(
+    "RESULTS_BACKEND_TIMEOUT", 3*3600
+)  # Results backend timeout (1 hour, increased from 40 minutes)
+
+# Optimize Playwright to use only headless browser (saves ~250MB disk space)
+WEBDRIVER_TYPE = "playwright"
+WEBDRIVER_OPTION_ARGS = [
+    "--disable-dev-shm-usage",  # Prevent shared memory issues
+    "--no-sandbox",  # Required in containers
+    "--disable-gpu",  # Not needed for screenshots
+    "--disable-software-rasterizer",
+]
 
 # ========================
 # SQL LAB RESULTS BACKEND (for async query results storage)
@@ -2156,14 +2188,27 @@ FEATURE_FLAGS = {
     # Modal and popup features for drill-to-detail
     "ENABLE_JAVASCRIPT_CONTROLS": True,
     
-    # UI features (disabled for cleaner embedded iframe)
-    "ALERT_REPORTS": False,         # CRITICAL: Disable all email/alert functionality
-    "ALERT_REPORT_TABS": False,     # Hide email report tabs
-    "ALERTS_ATTACH_REPORTS": False, # Disable email attachments
+    # UI features
+    "ALERT_REPORTS": True,          # Enable Reports & Alerts (scheduled emails/dashboards)
+    "ALERT_REPORT_TABS": True,      # Show email report tabs
+    "ALERTS_ATTACH_REPORTS": True,  # Enable email attachments (requires Pillow + Selenium)
     "DISABLE_SHARE_CHART": True,    # Hide share buttons in embedded
     "DISABLE_EDIT_CHART": True,     # Hide edit chart in embedded
     "THUMBNAILS": True,             # Keep thumbnails for dashboard preview
     "OMNIBAR": True,                # Keep omnibar for search
+    
+    # =============================================
+    # EMAIL/SMTP CONFIGURATION FOR REPORTS & ALERTS
+    # =============================================
+    # REQUIRED: Configure these settings to enable email reports
+    "EMAIL_NOTIFICATIONS": True,
+    "SMTP_HOST": os.getenv("SMTP_HOST", "smtp.gmail.com"),  # Your SMTP server
+    "SMTP_STARTTLS": True,
+    "SMTP_SSL": False,
+    "SMTP_USER": os.getenv("SMTP_USER", "your-email@gmail.com"),  # Your email
+    "SMTP_PORT": int(os.getenv("SMTP_PORT", "587")),
+    "SMTP_PASSWORD": os.getenv("SMTP_PASSWORD", "your-app-password"),  # App password, not regular password
+    "SMTP_MAIL_FROM": os.getenv("SMTP_MAIL_FROM", "superset@yourcompany.com"),  # From address
     
     # Disable analytics tracking that causes external redirects
     "SCARF_ANALYTICS": False,

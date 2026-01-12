@@ -2270,6 +2270,22 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
                     denied.add(table_)
 
             if denied:
+                from flask import g
+                
+                user_id = get_user_id()
+                username = getattr(g.user, "username", "Unknown") if hasattr(g, "user") else "Unknown"
+                is_guest = self.is_guest_user()
+                user_roles = [role.name for role in self.get_user_roles()] if hasattr(self, "get_user_roles") else []
+                denied_tables_str = ", ".join([f"{t.catalog}.{t.schema}.{t.table}" for t in denied])
+                
+                logger.warning(
+                    f"🚫 [Permission Denied] Table access denied:\n"
+                    f"  Database: {database.database_name if database else 'Unknown'}\n"
+                    f"  Denied Tables: {denied_tables_str}\n"
+                    f"  User: {username} (id={user_id}, is_guest={is_guest})\n"
+                    f"  User Roles: {user_roles}"
+                )
+                
                 raise SupersetSecurityException(
                     self.get_table_access_error_object(denied)
                 )
@@ -2281,6 +2297,22 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
             and self.is_guest_user()
             and query_context_modified(query_context)
         ):
+            from flask import g
+            
+            username = getattr(g.user, "username", "Unknown") if hasattr(g, "user") else "Unknown"
+            user_id = get_user_id()
+            chart_id = query_context.form_data.get("slice_id") if query_context.form_data else None
+            dashboard_id = query_context.form_data.get("dashboardId") if query_context.form_data else None
+            datasource_id = getattr(query_context.datasource, "id", None) if query_context.datasource else None
+            
+            logger.warning(
+                f"🚫 [Permission Denied] Guest user attempted to modify chart payload:\n"
+                f"  Chart ID: {chart_id}\n"
+                f"  Dashboard ID: {dashboard_id}\n"
+                f"  Datasource ID: {datasource_id}\n"
+                f"  User: {username} (id={user_id})"
+            )
+            
             raise SupersetSecurityException(
                 SupersetError(
                     error_type=SupersetErrorType.DASHBOARD_SECURITY_ACCESS_ERROR,
@@ -2357,6 +2389,33 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
                     and self.can_access_dashboard(dashboard_)
                 )
             ):
+                # Log detailed information before raising the exception
+                from flask import g
+                
+                chart_id = form_data.get("slice_id") if form_data else None
+                dashboard_id = form_data.get("dashboardId") if form_data else None
+                datasource_id = getattr(datasource, "id", None)
+                datasource_name = getattr(datasource, "name", getattr(datasource, "table_name", "Unknown"))
+                datasource_type = type(datasource).__name__
+                datasource_perm = getattr(datasource, "perm", None)
+                user_id = get_user_id()
+                username = getattr(g.user, "username", "Unknown") if hasattr(g, "user") else "Unknown"
+                is_guest = self.is_guest_user()
+                user_roles = [role.name for role in self.get_user_roles()] if hasattr(self, "get_user_roles") else []
+                
+                logger.warning(
+                    f"🚫 [Permission Denied] Chart data access denied:\n"
+                    f"  Chart ID: {chart_id}\n"
+                    f"  Dashboard ID: {dashboard_id}\n"
+                    f"  Datasource: {datasource_type}(id={datasource_id}, name='{datasource_name}')\n"
+                    f"  Datasource Permission: {datasource_perm}\n"
+                    f"  User: {username} (id={user_id}, is_guest={is_guest})\n"
+                    f"  User Roles: {user_roles}\n"
+                    f"  Can access schema: {self.can_access_schema(datasource)}\n"
+                    f"  Can access datasource: {self.can_access('datasource_access', datasource.perm or '')}\n"
+                    f"  Is owner: {self.is_owner(datasource)}"
+                )
+                
                 raise SupersetSecurityException(
                     self.get_datasource_access_error_object(datasource)
                 )

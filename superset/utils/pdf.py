@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 try:
     from PIL import Image
 except ModuleNotFoundError:
-    logger.info("No PIL installation found")
+    logger.debug("No PIL installation found")
 
 
 def build_pdf_from_screenshots(snapshots: list[bytes]) -> bytes:

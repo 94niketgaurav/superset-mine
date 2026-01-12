@@ -29,6 +29,69 @@ fi
 echo ""
 
 # ========================
+# Cleanup Old Caches
+# ========================
+echo "🧹 Cleaning up old caches to save disk space..."
+
+# Remove full Chromium, keep only headless shell (saves ~250MB)
+if [ -d "/app/superset_home/.cache/ms-playwright/chromium-1200/chrome-linux64" ]; then
+    echo "  ➜ Removing full Chromium browser (keeping headless shell)..."
+    rm -rf /app/superset_home/.cache/ms-playwright/chromium-1200/chrome-linux64/ 2>/dev/null || true
+    echo "    ✓ Freed ~250MB"
+fi
+
+# Clean up old Playwright versions (if multiple versions exist)
+OLD_CHROMIUM=$(find /app/superset_home/.cache/ms-playwright/ -maxdepth 1 -type d -name "chromium-*" ! -name "chromium-1200" 2>/dev/null | wc -l)
+if [ "$OLD_CHROMIUM" -gt 0 ]; then
+    echo "  ➜ Removing old Chromium versions..."
+    find /app/superset_home/.cache/ms-playwright/ -maxdepth 1 -type d -name "chromium-*" ! -name "chromium-1200" -exec rm -rf {} \; 2>/dev/null || true
+    echo "    ✓ Removed $OLD_CHROMIUM old version(s)"
+fi
+
+# Clean up large celery logs if they exceed 10MB
+if [ -f "/tmp/celery_worker.log" ]; then
+    CELERY_LOG_SIZE=$(stat -c%s "/tmp/celery_worker.log" 2>/dev/null || stat -f%z "/tmp/celery_worker.log" 2>/dev/null || echo "0")
+    if [ "$CELERY_LOG_SIZE" -gt 10485760 ]; then
+        echo "  ➜ Truncating large celery_worker.log ($(($CELERY_LOG_SIZE / 1048576))MB)..."
+        tail -n 1000 /tmp/celery_worker.log > /tmp/celery_worker.log.tmp && mv /tmp/celery_worker.log.tmp /tmp/celery_worker.log
+        echo "    ✓ Log truncated to last 1000 lines"
+    fi
+fi
+
+if [ -f "/tmp/celery_beat.log" ]; then
+    CELERY_BEAT_SIZE=$(stat -c%s "/tmp/celery_beat.log" 2>/dev/null || stat -f%z "/tmp/celery_beat.log" 2>/dev/null || echo "0")
+    if [ "$CELERY_BEAT_SIZE" -gt 10485760 ]; then
+        echo "  ➜ Truncating large celery_beat.log ($(($CELERY_BEAT_SIZE / 1048576))MB)..."
+        tail -n 1000 /tmp/celery_beat.log > /tmp/celery_beat.log.tmp && mv /tmp/celery_beat.log.tmp /tmp/celery_beat.log
+        echo "    ✓ Log truncated to last 1000 lines"
+    fi
+fi
+
+# Clean up old temporary directories (from Playwright, SQL Lab, etc.)
+# These accumulate when processes crash or timeout without cleanup
+echo "  ➜ Cleaning up old temporary directories in /tmp..."
+OLD_TMP_COUNT=$(find /tmp -maxdepth 1 -type d -name "tmp*" -mtime +1 2>/dev/null | wc -l)
+if [ "$OLD_TMP_COUNT" -gt 0 ]; then
+    echo "    Found $OLD_TMP_COUNT old temp directories (>24 hours old)"
+    # Delete temp directories older than 24 hours
+    find /tmp -maxdepth 1 -type d -name "tmp*" -mtime +1 -exec rm -rf {} \; 2>/dev/null || true
+    echo "    ✓ Removed old temporary directories"
+else
+    echo "    No old temp directories to clean"
+fi
+
+# Clean up old uv-setuptools lock files (these are 0 bytes and safe to remove)
+OLD_LOCK_COUNT=$(find /tmp -maxdepth 1 -type f -name "uv-setuptools-*.lock" -mtime +7 2>/dev/null | wc -l)
+if [ "$OLD_LOCK_COUNT" -gt 0 ]; then
+    echo "  ➜ Removing $OLD_LOCK_COUNT old setuptools lock files..."
+    find /tmp -maxdepth 1 -type f -name "uv-setuptools-*.lock" -mtime +7 -delete 2>/dev/null || true
+    echo "    ✓ Removed old lock files"
+fi
+
+echo "✅ Cache cleanup completed"
+echo ""
+
+# ========================
 # Environment Variables
 # ========================
 # Load .env.local or .env1.local if it exists (for local development)
@@ -110,10 +173,34 @@ LOG_ROTATION_PID=""
 rotate_log_if_needed() {
     local logfile=$1
     local max_size=$2
+    
+    # Check available disk space before rotation (need at least 50MB free)
+    local available_space=$(df -m /tmp 2>/dev/null | tail -1 | awk '{print $4}' || echo 1000)
+    if [ "$available_space" -lt 50 ]; then
+        # Log warning but don't fail - try to rotate anyway to free space
+        echo "$(date '+%Y-%m-%d %H:%M:%S'): ⚠️  WARNING: Low disk space (${available_space}MB free), attempting rotation" >> "$logfile" 2>/dev/null || true
+    fi
+    
     if [ -f "$logfile" ]; then
         # Get file size (works on both Linux and macOS)
         local file_size=$(stat -f%z "$logfile" 2>/dev/null || stat -c%s "$logfile" 2>/dev/null || echo 0)
+        local file_size_mb=$((file_size / 1024 / 1024))
+        
+        # CRITICAL: Delete log file if it exceeds 100MB (104857600 bytes)
+        if [ "$file_size" -gt 104857600 ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S'): ⚠️  Log file exceeds 100MB (${file_size_mb}MB), deleting to prevent disk space issues" >> "$logfile" 2>/dev/null || true
+            > "$logfile"  # Clear the log file
+            # Also delete any existing .old file for this log
+            rm -f "${logfile}.old" 2>/dev/null || true
+            echo "$(date '+%Y-%m-%d %H:%M:%S'): Log cleared (was ${file_size_mb}MB)" >> "$logfile"
+            return 0
+        fi
+        
+        # Normal rotation if file exceeds max_size but is under 100MB
         if [ "$file_size" -gt "$max_size" ]; then
+            # Delete any existing .old file first (keep only 1 file)
+            rm -f "${logfile}.old" 2>/dev/null || true
+            
             # Keep last 1000 lines and rotate
             tail -1000 "$logfile" > "${logfile}.old" 2>/dev/null || true
             > "$logfile"  # Clear current log
@@ -128,16 +215,45 @@ start_log_rotation_daemon() {
     (
         while true; do
             sleep 3600  # Check every hour
+            
+            # Check disk space and log warning if low
+            local available_space=$(df -m /tmp 2>/dev/null | tail -1 | awk '{print $4}' || echo 1000)
+            if [ "$available_space" -lt 100 ]; then
+                echo "$(date '+%Y-%m-%d %H:%M:%S'): ⚠️  CRITICAL: Low disk space (${available_space}MB free)" >> /tmp/log_rotation.log 2>/dev/null || true
+            fi
+            
+            # Rotate logs (will delete files >100MB and keep only 1 .old file per log)
             rotate_log_if_needed "/tmp/celery_worker.log" "${CELERY_WORKER_LOG_MAX_SIZE:-10485760}"
             rotate_log_if_needed "/tmp/celery_beat.log" "${CELERY_BEAT_LOG_MAX_SIZE:-5242880}"
             rotate_log_if_needed "/tmp/websocket.log" "${WEBSOCKET_LOG_MAX_SIZE:-5242880}"
+            
+            # CRITICAL: Ensure only 1 .old file exists per log (delete any extras)
+            for logfile in /tmp/celery_worker.log /tmp/celery_beat.log /tmp/websocket.log; do
+                # Count .old files for this log
+                local old_count=$(ls -1 "${logfile}".old* 2>/dev/null | wc -l)
+                if [ "$old_count" -gt 1 ]; then
+                    # Keep only the newest .old file, delete all others
+                    ls -t "${logfile}".old* 2>/dev/null | tail -n +2 | xargs rm -f 2>/dev/null || true
+                fi
+            done
+            
+            # Delete any log files (current or .old) that exceed 100MB
+            find /tmp -name "*.log" -o -name "*.log.old" 2>/dev/null | while read -r file; do
+                if [ -f "$file" ]; then
+                    local file_size=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null || echo 0)
+                    if [ "$file_size" -gt 104857600 ]; then
+                        echo "$(date '+%Y-%m-%d %H:%M:%S'): Deleting oversized log file: $file ($((file_size / 1024 / 1024))MB)" >> /tmp/log_rotation.log 2>/dev/null || true
+                        rm -f "$file" 2>/dev/null || true
+                    fi
+                fi
+            done
             
             # Clean up old rotated logs older than 7 days
             find /tmp -name "*.log.old" -mtime +7 -delete 2>/dev/null || true
         done
     ) &
     LOG_ROTATION_PID=$!
-    echo "📋 Log rotation daemon started (PID: $LOG_ROTATION_PID)"
+    echo "📋 Log rotation daemon started (PID: $LOG_ROTATION_PID, checks every hour, deletes files >100MB, keeps only 1 .old file per log)"
 }
 
 # Function to handle cleanup
@@ -391,12 +507,36 @@ except Exception as e:
     print('false')
 " 2>/dev/null || echo "false")
 
-if [ "$GLOBAL_ASYNC_QUERIES_ENABLED" = "true" ]; then
-    echo "✅ GLOBAL_ASYNC_QUERIES is enabled - Celery workers will be started"
+# Check if Celery workers should start (needed for async queries OR scheduled reports)
+# Celery is needed for:
+# - GLOBAL_ASYNC_QUERIES: Async chart/dashboard loading
+# - ALERT_REPORTS: Scheduled email reports
+# - Thumbnail generation, cache warming, etc.
+ALERT_REPORTS_ENABLED=$(python -c "
+import sys
+import os
+sys.path.insert(0, '/app')
+os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
+try:
+    from superset import create_app
+    flask_app = create_app()
+    with flask_app.app_context():
+        from superset.extensions import feature_flag_manager
+        is_enabled = feature_flag_manager.is_feature_enabled('ALERT_REPORTS')
+        print('true' if is_enabled else 'false')
+except Exception as e:
+    # Default to false if we can't check
+    print('false')
+" 2>/dev/null || echo "false")
+
+if [ "$GLOBAL_ASYNC_QUERIES_ENABLED" = "true" ] || [ "$ALERT_REPORTS_ENABLED" = "true" ]; then
     CELERY_WORKER_SHOULD_START=true
+    echo "✅ Celery workers will be started for:"
+    [ "$GLOBAL_ASYNC_QUERIES_ENABLED" = "true" ] && echo "   - GLOBAL_ASYNC_QUERIES (async chart/dashboard loading)"
+    [ "$ALERT_REPORTS_ENABLED" = "true" ] && echo "   - ALERT_REPORTS (scheduled email reports)"
 else
-    echo "ℹ️  GLOBAL_ASYNC_QUERIES is disabled - Skipping Celery worker startup"
-    echo "   All queries will run synchronously (no async processing)"
+    echo "ℹ️  Both GLOBAL_ASYNC_QUERIES and ALERT_REPORTS are disabled"
+    echo "   Skipping Celery worker startup (all queries will run synchronously)"
     CELERY_WORKER_SHOULD_START=false
 fi
 echo ""
@@ -815,8 +955,8 @@ except Exception as e:
     fi
 done
 else
-    # GLOBAL_ASYNC_QUERIES is disabled - skip Celery worker startup
-    echo "ℹ️  Skipping Celery worker startup (GLOBAL_ASYNC_QUERIES is disabled)"
+    # Both GLOBAL_ASYNC_QUERIES and ALERT_REPORTS are disabled - skip Celery worker
+    echo "ℹ️  Skipping Celery worker startup (no features require it)"
     CELERY_WORKER_PID=""
 fi
 
@@ -849,15 +989,16 @@ sleep 2  # Give beat time to start
         echo "⚠️  Warning: Celery Beat may not have started. Check logs: /tmp/celery_beat.log"
     fi
 else
-    # GLOBAL_ASYNC_QUERIES is disabled - skip Celery Beat startup
-    echo "ℹ️  Skipping Celery Beat startup (GLOBAL_ASYNC_QUERIES is disabled)"
+    # Both GLOBAL_ASYNC_QUERIES and ALERT_REPORTS are disabled - skip Celery Beat
+    echo "ℹ️  Skipping Celery Beat startup (no scheduled tasks required)"
     CELERY_BEAT_PID=""
 fi
 
 # ========================
 # Start WebSocket Server (only if GLOBAL_ASYNC_QUERIES is enabled)
+# Note: WebSocket is ONLY needed for GLOBAL_ASYNC_QUERIES, not for ALERT_REPORTS
 # ========================
-if [ "$CELERY_WORKER_SHOULD_START" = "true" ]; then
+if [ "$GLOBAL_ASYNC_QUERIES_ENABLED" = "true" ]; then
     echo ""
     echo "🔌 Starting WebSocket server for async queries..."
 
@@ -1501,10 +1642,11 @@ print(secret)
     fi  # Close if [ ! -d "/app/superset-websocket" ] from line 865
 else
     # GLOBAL_ASYNC_QUERIES is disabled - skip WebSocket server startup
+    # Note: Reports & Alerts don't need WebSocket, only GLOBAL_ASYNC_QUERIES does
     echo "ℹ️  Skipping WebSocket server startup (GLOBAL_ASYNC_QUERIES is disabled)"
     WEBSOCKET_PID=""
     WEBSOCKET_SHOULD_START=false
-fi  # Close if [ "$CELERY_WORKER_SHOULD_START" = "true" ] for WebSocket
+fi  # Close if [ "$GLOBAL_ASYNC_QUERIES_ENABLED" = "true" ] for WebSocket
 
 # ========================
 # Start Flask Application
@@ -1801,6 +1943,46 @@ else
     echo "  - WebSocket:       ❌ Not available (using HTTP polling)"
 fi
 echo ""
+
+# CRITICAL: Verify database connection before starting Flask
+# This prevents Flask from crashing during initialization due to database issues
+echo "🔍 Verifying database connection before starting Flask..."
+set +e  # Temporarily disable exit on error for this check
+python -c "
+import sys
+import os
+import logging
+logging.getLogger().setLevel(logging.ERROR)  # Suppress verbose logs
+sys.path.insert(0, '/app')
+os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
+try:
+    from superset import create_app
+    print('✅ Creating Flask app to test database connection...')
+    app = create_app()
+    with app.app_context():
+        from superset.extensions import db
+        print('✅ Testing database connection...')
+        db.session.execute(db.text('SELECT 1'))
+    print('✅ Database connection verified - Flask can start safely')
+except Exception as e:
+    print(f'❌ Database connection failed: {e}')
+    import traceback
+    traceback.print_exc()
+    sys.exit(1)
+" 2>&1
+DB_CHECK_EXIT_CODE=$?
+set -e  # Re-enable exit on error
+
+if [ $DB_CHECK_EXIT_CODE -ne 0 ]; then
+    echo "❌ CRITICAL: Database connection check failed!"
+    echo "   Flask will not start until database is accessible."
+    echo "   Check database connectivity and credentials."
+    echo "   Pod will restart and retry..."
+    exit 1
+fi
+
+echo "✅ Database connection verified"
+echo "🚀 Starting Flask application..."
 
 # Start Flask app in foreground (this will be the main process)
 exec python wsgi_with_prefix.py

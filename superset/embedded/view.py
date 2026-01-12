@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import logging
 from typing import Callable
 
 from flask import abort, current_app, request
@@ -26,6 +27,8 @@ from superset.daos.dashboard import EmbeddedDashboardDAO
 from superset.superset_typing import FlaskResponse
 from superset.utils import json
 from superset.views.base import BaseSupersetView, common_bootstrap_payload
+
+logger = logging.getLogger(__name__)
 
 
 class EmbeddedView(BaseSupersetView):
@@ -64,6 +67,15 @@ class EmbeddedView(BaseSupersetView):
                 break
 
         if not is_referrer_allowed:
+            dashboard_title = getattr(embedded.dashboard, "dashboard_title", "Unknown")
+            logger.warning(
+                "🚫 Embedded dashboard access denied - "
+                f"UUID: {uuid}, "
+                f"Dashboard ID: {embedded.dashboard_id}, "
+                f"Dashboard Title: '{dashboard_title}', "
+                f"Referrer: {request.referrer}, "
+                f"Allowed domains: {embedded.allowed_domains}"
+            )
             abort(403)
 
         # Log in as an anonymous user, just for this view.
