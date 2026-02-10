@@ -752,24 +752,80 @@ class ChartRestApi(BaseSupersetModelRestApi):
         )
 
         if cache_payload.should_trigger_task():
-            self.incr_stats("async", self.thumbnail.__name__)
-            logger.info(
-                "Triggering thumbnail compute (chart id: %s) ASYNC", str(chart.id)
-            )
-            screenshot_obj.cache.set(cache_key, ScreenshotCachePayload().to_dict())
-            cache_chart_thumbnail.delay(
-                current_user=current_user,
-                chart_id=chart.id,
-                force=False,
-            )
+            # Check if async queries are enabled - if not, generate synchronously
+            use_async = is_feature_enabled("GLOBAL_ASYNC_QUERIES")
+
+            if use_async:
+                self.incr_stats("async", self.thumbnail.__name__)
+                logger.info(
+                    "Triggering thumbnail compute (chart id: %s) ASYNC", str(chart.id)
+                )
+                screenshot_obj.cache.set(cache_key, ScreenshotCachePayload().to_dict())
+                cache_chart_thumbnail.delay(
+                    current_user=current_user,
+                    chart_id=chart.id,
+                    force=False,
+                )
+                return self.response(
+                    202,
+                    task_updated_at=cache_payload.get_timestamp(),
+                    task_status=cache_payload.get_status(),
+                )
+            else:
+                # Generate thumbnail synchronously when async queries are disabled
+                logger.info(
+                    "Triggering thumbnail compute (chart id: %s) SYNC", str(chart.id)
+                )
+                screenshot_obj.cache.set(
+                    cache_key, ScreenshotCachePayload().to_dict()
+                )
+                # Call synchronously (without .delay())
+                try:
+                    cache_chart_thumbnail(
+                        current_user=current_user,
+                        chart_id=chart.id,
+                        force=False,
+                    )
+                    # After sync generation, get the image from cache
+                    cache_payload = (
+                        screenshot_obj.get_from_cache_key(cache_key)
+                        or ScreenshotCachePayload()
+                    )
+                    image = cache_payload.get_image()
+                    if image:
+                        return Response(
+                            FileWrapper(image),
+                            mimetype="image/png",
+                            direct_passthrough=True,
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to generate thumbnail synchronously "
+                        "(chart id: %s): %s",
+                        str(chart.id),
+                        str(e),
+                    )
+                # If still not available or error occurred, return 202
+                cache_payload = (
+                    screenshot_obj.get_from_cache_key(cache_key)
+                    or ScreenshotCachePayload()
+                )
+                return self.response(
+                    202,
+                    task_updated_at=cache_payload.get_timestamp(),
+                    task_status=cache_payload.get_status(),
+                )
+        self.incr_stats("from_cache", self.thumbnail.__name__)
+        image = cache_payload.get_image()
+        if image is None:
+            # Image not yet available, return 202 Accepted
             return self.response(
                 202,
                 task_updated_at=cache_payload.get_timestamp(),
                 task_status=cache_payload.get_status(),
             )
-        self.incr_stats("from_cache", self.thumbnail.__name__)
         return Response(
-            FileWrapper(cache_payload.get_image()),
+            FileWrapper(image),
             mimetype="image/png",
             direct_passthrough=True,
         )

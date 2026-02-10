@@ -121,6 +121,7 @@ SqlResults = dict[str, Any]
 
 class Superset(BaseSupersetView):
     """The base views for Superset!"""
+    route_base = "/superset"  # Explicitly set route_base for Flask-AppBuilder route registration
 
     logger = logging.getLogger(__name__)
 
@@ -421,7 +422,7 @@ class Superset(BaseSupersetView):
                     )
             except (ChartNotFoundError, ExplorePermalinkGetFailedError) as ex:
                 flash(__("Error: %(msg)s", msg=ex.message), "danger")
-                return redirect("/chart/list/")
+                return redirect("/insights/chart/list/")
         elif form_data_key:
             parameters = CommandParameters(key=form_data_key)
             value = GetFormDataCommand(parameters).run()
@@ -840,10 +841,10 @@ class Superset(BaseSupersetView):
             value = GetDashboardPermalinkCommand(key).run()
         except DashboardPermalinkGetFailedError as ex:
             flash(__("Error: %(msg)s", msg=ex.message), "danger")
-            return redirect("/dashboard/list/")
+            return redirect("/insights/dashboard/list/")
         except DashboardAccessDeniedError as ex:
             flash(__("Error: %(msg)s", msg=ex.message), "danger")
-            return redirect("/dashboard/list/")
+            return redirect("/insights/dashboard/list/")
         if not value:
             return json_error_response(_("permalink state not found"), status=404)
         dashboard_id, state = value["dashboardId"], value.get("state", {})
@@ -922,6 +923,6 @@ class Superset(BaseSupersetView):
     @has_access
     @event_logger.log_this
     @expose("/sqllab/history/", methods=("GET",))
-    @deprecated(new_target="/sqllab/history")
+    @deprecated(new_target="/insights/sqllab/history")
     def sqllab_history(self) -> FlaskResponse:
-        return redirect("/sqllab/history")
+        return redirect("/insights/sqllab/history")

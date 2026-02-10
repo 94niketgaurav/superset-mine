@@ -336,19 +336,37 @@ class SqlLabRestApi(BaseSupersetApi):
             500:
               $ref: '#/components/responses/500'
         """
-        params = kwargs["rison"]
-        key = params.get("key")
-        rows = params.get("rows")
-        result = SqlExecutionResultsCommand(key=key, rows=rows).run()
+        try:
+            params = kwargs["rison"]
+            key = params.get("key")
+            rows = params.get("rows")
+            
+            logger.info(f"Fetching SQL Lab results: key={key}, rows={rows}")
+            result = SqlExecutionResultsCommand(key=key, rows=rows).run()
 
-        # Using pessimistic json serialization since some database drivers can return
-        # unserializeable types at times
-        payload = json.dumps(
-            result,
-            default=json.pessimistic_json_iso_dttm_ser,
-            ignore_nan=True,
-        )
-        return json_success(payload, 200)
+            # Using pessimistic json serialization since some database drivers can return
+            # unserializeable types at times
+            payload = json.dumps(
+                result,
+                default=json.pessimistic_json_iso_dttm_ser,
+                ignore_nan=True,
+            )
+            logger.info(f"Successfully fetched SQL Lab results: key={key}, payload_size={len(payload)}")
+            return json_success(payload, 200)
+        except Exception as ex:
+            # Check if it's a SupersetErrorException (expected errors like 404, 410)
+            from superset.exceptions import SupersetErrorException
+            if isinstance(ex, SupersetErrorException):
+                # These are expected errors (404, 410, etc.) - re-raise them
+                logger.warning(f"SQL Lab results error (expected): key={key}, status={getattr(ex, 'status', 500)}, error={ex}")
+                raise
+            # Unexpected errors - log and return 500
+            logger.error(
+                f"Unexpected error fetching SQL Lab results: key={key}, "
+                f"error={type(ex).__name__}: {str(ex)}",
+                exc_info=True
+            )
+            raise
 
     @expose("/execute/", methods=("POST",))
     @protect()

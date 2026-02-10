@@ -70,8 +70,10 @@ const LocationPathnameLogger = () => {
   return <></>;
 };
 
+export const BASENAME = '/insights';
+
 const App = () => (
-  <Router>
+  <Router basename={BASENAME}>
     <ScrollToTop />
     <LocationPathnameLogger />
     <RootContextProviders>

@@ -17,5 +17,6 @@
  * under the License.
  */
 
-export * from './constants';
+// Note: constants (FAST_DEBOUNCE, SLOW_DEBOUNCE) are exported from ./utils, not here
+// to avoid duplicate exports
 export { default as SafeMarkdown } from './SafeMarkdown';

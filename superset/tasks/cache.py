@@ -329,3 +329,117 @@ def cache_warmup(
             logger.warn("Executor not found for %s", payload)
 
     return results
+
+
+@celery_app.task(name="superset.tasks.cache.refresh_dashboard_cache")
+def refresh_dashboard_cache() -> dict[str, Any]:
+    """
+    Refresh cache for specific dashboards based on CACHE_REFRESH_DASHBOARD_IDS environment variable.
+    
+    This task reads dashboard IDs from CACHE_REFRESH_DASHBOARD_IDS (comma-separated or JSON array)
+    and refreshes all charts in those dashboards every 12 hours.
+    """
+    import os
+    import json as json_lib
+    from superset.commands.chart.warm_up_cache import ChartWarmUpCacheCommand
+    
+    logger.info("Starting dashboard cache refresh task")
+    
+    # Read dashboard IDs from environment variable
+    dashboard_ids_env = os.getenv("CACHE_REFRESH_DASHBOARD_IDS", "")
+    if not dashboard_ids_env:
+        logger.info("CACHE_REFRESH_DASHBOARD_IDS not set, skipping cache refresh")
+        return {"status": "skipped", "reason": "CACHE_REFRESH_DASHBOARD_IDS not set"}
+    
+    # Parse dashboard IDs (supports JSON array or comma-separated)
+    # Supports formats:
+    #   - JSON array: "[4,5,6]" or "[4 , 5, 6]" (with spaces)
+    #   - Comma-separated: "4,5,6" or "4, 5, 6" (with spaces)
+    try:
+        dashboard_ids_env = dashboard_ids_env.strip()
+        
+        # Try JSON array first (if it starts with [)
+        if dashboard_ids_env.startswith("["):
+            # Parse JSON array (handles spaces: [4 , 5, 6])
+            dashboard_ids = json_lib.loads(dashboard_ids_env)
+            # Ensure it's a list of integers
+            dashboard_ids = [int(id) for id in dashboard_ids]
+        else:
+            # Comma-separated list (handles spaces: "4, 5, 6" or "4,5,6")
+            dashboard_ids = [
+                int(id.strip()) 
+                for id in dashboard_ids_env.split(",") 
+                if id.strip()
+            ]
+    except (json_lib.JSONDecodeError, ValueError) as e:
+        logger.error(f"Failed to parse CACHE_REFRESH_DASHBOARD_IDS: {e}")
+        logger.error(f"Value received: {dashboard_ids_env}")
+        return {"status": "error", "reason": f"Invalid CACHE_REFRESH_DASHBOARD_IDS format: {e}"}
+    
+    if not dashboard_ids:
+        logger.info("No dashboard IDs found in CACHE_REFRESH_DASHBOARD_IDS")
+        return {"status": "skipped", "reason": "No dashboard IDs found"}
+    
+    logger.info(f"Refreshing cache for dashboards: {dashboard_ids}")
+    
+    results = {
+        "status": "success",
+        "dashboards_processed": 0,
+        "charts_refreshed": 0,
+        "errors": []
+    }
+    
+    try:
+        # Get dashboards
+        dashboards = db.session.query(Dashboard).filter(Dashboard.id.in_(dashboard_ids)).all()
+        
+        if not dashboards:
+            logger.warning(f"No dashboards found with IDs: {dashboard_ids}")
+            return {"status": "error", "reason": f"No dashboards found with IDs: {dashboard_ids}"}
+        
+        # Refresh charts in each dashboard
+        for dashboard in dashboards:
+            logger.info(f"Refreshing cache for dashboard: {dashboard.dashboard_title} (ID: {dashboard.id})")
+            results["dashboards_processed"] += 1
+            
+            for chart in dashboard.slices:
+                try:
+                    # Use ChartWarmUpCacheCommand to refresh chart cache
+                    # This will force refresh the chart data and cache it
+                    result = ChartWarmUpCacheCommand(
+                        chart_or_id=chart.id,
+                        dashboard_id=dashboard.id,
+                        extra_filters=None
+                    ).run()
+                    
+                    if result.get("viz_error"):
+                        logger.warning(
+                            f"Error refreshing chart {chart.id} in dashboard {dashboard.id}: {result.get('viz_error')}"
+                        )
+                        results["errors"].append({
+                            "chart_id": chart.id,
+                            "dashboard_id": dashboard.id,
+                            "error": result.get("viz_error")
+                        })
+                    else:
+                        logger.info(f"Successfully refreshed chart {chart.id} in dashboard {dashboard.id}")
+                        results["charts_refreshed"] += 1
+                        
+                except Exception as e:
+                    logger.error(f"Failed to refresh chart {chart.id} in dashboard {dashboard.id}: {e}", exc_info=True)
+                    results["errors"].append({
+                        "chart_id": chart.id,
+                        "dashboard_id": dashboard.id,
+                        "error": str(e)
+                    })
+        
+        logger.info(
+            f"Cache refresh completed: {results['dashboards_processed']} dashboards, "
+            f"{results['charts_refreshed']} charts refreshed, {len(results['errors'])} errors"
+        )
+        
+        return results
+        
+    except Exception as e:
+        logger.error(f"Failed to refresh dashboard cache: {e}", exc_info=True)
+        return {"status": "error", "reason": str(e)}

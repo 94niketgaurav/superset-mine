@@ -1509,7 +1509,35 @@ class SqlaTable(
                 )
             else:
                 sqla_column = column(column_name)
-            sqla_metric = self.sqla_aggregations[metric["aggregate"]](sqla_column)
+
+            # CRITICAL: Handle JSONB columns for PostgreSQL
+            # PostgreSQL cannot directly apply numeric aggregations
+            # (SUM, AVG) to JSONB columns. We need to cast JSONB to numeric first
+            aggregate_name = metric["aggregate"]
+            numeric_aggregations = {"SUM", "AVG", "MIN", "MAX"}
+
+            if aggregate_name in numeric_aggregations and table_column:
+                column_type = str(table_column.type or "").upper()
+                # Check for JSONB (PostgreSQL) or JSON types that need casting
+                is_jsonb = (
+                    "JSONB" in column_type
+                    or (
+                        "JSON" in column_type
+                        and self.database.backend in ("postgresql", "postgres")
+                    )
+                )
+                if is_jsonb:
+                    # Cast JSONB to numeric before applying aggregation
+                    # PostgreSQL will handle the cast if JSONB contains numeric
+                    # values. Use PostgreSQL-specific cast: column::NUMERIC
+                    # Note: literal_column is already imported at the top of the file
+                    sqla_column = literal_column(f"{column_name}::NUMERIC")
+                    logger.debug(
+                        f"⚠️ Casting JSONB column '{column_name}' to NUMERIC "
+                        f"for {aggregate_name} aggregation"
+                    )
+
+            sqla_metric = self.sqla_aggregations[aggregate_name](sqla_column)
         elif expression_type == utils.AdhocMetricExpressionType.SQL:
             try:
                 expression = self._process_sql_expression(
@@ -1762,8 +1790,11 @@ class SqlaTable(
             # everything else / the default should be to let things bubble up.
             df = pd.DataFrame()
             status = QueryStatus.FAILED
-            logger.warning(
-                "Query %s on schema %s failed", sql, self.schema, exc_info=True
+            # Log query failure at INFO level (no full traceback to reduce noise)
+            # Full traceback is available in Celery's task error logging if needed
+            error_msg = utils.error_msg_from_exception(ex)
+            logger.info(
+                "Query on schema %s failed: %s", self.schema, error_msg[:200]
             )
             db_engine_spec = self.db_engine_spec
             errors = [

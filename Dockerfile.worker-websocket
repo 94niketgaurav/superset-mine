@@ -1,0 +1,245 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+######################################################################
+# Worker + WebSocket Dockerfile for Superset
+# This image includes:
+# - Celery worker for async queries
+# - Celery Beat for scheduled tasks
+# - WebSocket server for real-time async query updates
+# - NO Flask application (Flask runs in separate pod)
+#
+# Use this for the worker pod in a split architecture deployment
+######################################################################
+ARG PY_VER=3.11.13-slim-bookworm
+ARG NODE_VER=20-bookworm-slim
+ARG BUILDPLATFORM=${BUILDPLATFORM:-amd64}
+
+######################################################################
+# WebSocket build stage - Compile TypeScript
+######################################################################
+FROM --platform=${BUILDPLATFORM} node:${NODE_VER} AS websocket-build
+
+# CRITICAL: Verify Node.js version is 20.x before proceeding
+RUN echo "🔍 Verifying Node.js version in WebSocket build stage..." && \
+    NODE_VER=$(node --version) && \
+    echo "   Node.js version: $NODE_VER" && \
+    if ! echo "$NODE_VER" | grep -q "^v20\."; then \
+        echo "❌ ERROR: Node.js version is not 20.x. Got: $NODE_VER" && \
+        echo "   This will cause npm compatibility issues" && \
+        exit 1; \
+    fi && \
+    echo "✅ Node.js 20.x verified in build stage"
+
+WORKDIR /app/superset-websocket
+
+# Copy package files
+COPY superset-websocket/package.json superset-websocket/package-lock.json ./
+
+# CRITICAL: Install dependencies (including dev dependencies for build)
+# This installs TypeScript compiler and all required packages
+# Add retry logic for network failures
+RUN echo "📦 Installing WebSocket server dependencies..." && \
+    # Configure npm for better network reliability
+    npm config set fetch-retries 5 && \
+    npm config set fetch-retry-mintimeout 20000 && \
+    npm config set fetch-retry-maxtimeout 120000 && \
+    npm config set fetch-timeout 300000 && \
+    # Retry npm ci up to 3 times on network failures
+    MAX_RETRIES=3 && \
+    RETRY_COUNT=0 && \
+    while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do \
+        echo "   Attempt $((RETRY_COUNT + 1))/$MAX_RETRIES..." && \
+        if npm ci --legacy-peer-deps --no-audit --prefer-offline 2>&1; then \
+            echo "✅ Dependencies installed successfully" && \
+            break; \
+        else \
+            RETRY_COUNT=$((RETRY_COUNT + 1)); \
+            if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then \
+                echo "⚠️  Network error, retrying in 10 seconds... (attempt $RETRY_COUNT/$MAX_RETRIES)" && \
+                sleep 10; \
+            else \
+                echo "❌ ERROR: Failed to install dependencies after $MAX_RETRIES attempts" && \
+                echo "   This is usually a network connectivity issue" && \
+                echo "   Check your internet connection or Docker network settings" && \
+                exit 1; \
+            fi; \
+        fi; \
+    done
+
+# Copy WebSocket source files
+COPY superset-websocket/src ./src
+COPY superset-websocket/tsconfig.json ./
+
+# Build TypeScript to JavaScript
+# This creates dist/index.js which is used at runtime
+RUN npm run build && \
+    echo "✅ WebSocket TypeScript build completed" && \
+    # Verify build output exists
+    if [ ! -f "dist/index.js" ]; then \
+        echo "❌ ERROR: dist/index.js not found after build" && \
+        exit 1; \
+    fi && \
+    echo "✅ WebSocket build output verified (dist/index.js exists)"
+
+######################################################################
+# Python application stage
+######################################################################
+FROM python:${PY_VER} AS superset
+
+# Set environment variables
+ENV SUPERSET_HOME=/app \
+    SUPERSET_PORT=8088 \
+    WEBSOCKET_PORT=8080 \
+    PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    FLASK_APP=superset.app:create_app() \
+    SUPERSET_ENV=production
+
+# Create superset user
+RUN groupadd -r superset && \
+    useradd -r -g superset superset && \
+    mkdir -p ${SUPERSET_HOME} && \
+    chown -R superset:superset ${SUPERSET_HOME}
+
+WORKDIR ${SUPERSET_HOME}
+
+# Install system dependencies (including Node.js for WebSocket runtime)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    gcc \
+    g++ \
+    libpq-dev \
+    libffi-dev \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Node.js 20.x for WebSocket server runtime
+# CRITICAL: WebSocket server needs Node.js 20.x to run
+RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
+    apt-get install -y nodejs && \
+    # Verify Node.js version
+    NODE_VER=$(node --version) && \
+    echo "✅ Node.js installed: $NODE_VER" && \
+    if ! echo "$NODE_VER" | grep -q "^v20\."; then \
+        echo "❌ ERROR: Node.js version is not 20.x. Got: $NODE_VER" && \
+        exit 1; \
+    fi && \
+    # Verify npm is available
+    NPM_VER=$(npm --version) && \
+    echo "✅ npm installed: $NPM_VER" && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install uv for faster package installation
+RUN pip install --no-cache-dir uv
+
+# Copy requirements and install Python dependencies
+COPY requirements/ requirements/
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install --system -r requirements/base.txt
+
+# Copy application files (needed for Celery tasks)
+COPY superset/ superset/
+COPY custom_superset_config.py ./
+
+# Copy Worker + WebSocket init script
+COPY init-and-run-worker-websocket.sh ./
+RUN chmod +x init-and-run-worker-websocket.sh && \
+    # Verify the script exists and is executable
+    test -f init-and-run-worker-websocket.sh && \
+    test -x init-and-run-worker-websocket.sh && \
+    echo "✅ init-and-run-worker-websocket.sh copied successfully" && \
+    echo "📋 Script details:" && \
+    ls -lh init-and-run-worker-websocket.sh && \
+    # Verify it contains expected content
+    echo "🔍 Verifying script content..." && \
+    grep -q "Celery Worker\|WebSocket\|Celery Beat" init-and-run-worker-websocket.sh && \
+    echo "✅ Script verification passed - Worker + WebSocket script"
+
+# Install Superset (needed for Celery tasks)
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install .
+
+# Copy WebSocket server files from build stage
+# Copy the built dist, package files, and node_modules (production dependencies)
+COPY --from=websocket-build /app/superset-websocket/dist ./superset-websocket/dist
+COPY --from=websocket-build /app/superset-websocket/package*.json ./superset-websocket/
+COPY --from=websocket-build /app/superset-websocket/node_modules ./superset-websocket/node_modules
+COPY superset-websocket/extend-jwt-secret.sh ./superset-websocket/
+RUN chmod +x ./superset-websocket/extend-jwt-secret.sh
+
+# CRITICAL: Verify WebSocket dependencies are installed
+RUN echo "🔍 Verifying WebSocket server dependencies..." && \
+    if [ ! -d "./superset-websocket/node_modules" ]; then \
+        echo "❌ ERROR: node_modules not found in superset-websocket" && \
+        echo "   Dependencies were not installed during build stage" && \
+        exit 1; \
+    fi && \
+    # Verify node_modules is not empty and contains packages
+    if [ ! -f "./superset-websocket/node_modules/.package-lock.json" ] && [ ! -d "./superset-websocket/node_modules/ws" ]; then \
+        echo "⚠️  Warning: node_modules may be incomplete" && \
+        echo "   Verifying critical packages..." && \
+        (cd ./superset-websocket && npm list --depth=0 2>/dev/null || echo "   npm list failed, but continuing..."); \
+    fi && \
+    # Verify dist/index.js exists (build output)
+    if [ ! -f "./superset-websocket/dist/index.js" ]; then \
+        echo "⚠️  Warning: dist/index.js not found - will be built at runtime" && \
+        echo "   This is OK if FORCE_REBUILD_WEBSOCKET=true is set"; \
+    else \
+        echo "✅ WebSocket build output verified (dist/index.js exists)"; \
+    fi && \
+    echo "✅ WebSocket server dependencies verified" && \
+    # Verify Node.js is available for runtime (needed for WebSocket server)
+    echo "🔍 Verifying Node.js runtime..." && \
+    NODE_VER=$(node --version) && \
+    NPM_VER=$(npm --version) && \
+    echo "   Node.js version: $NODE_VER" && \
+    echo "   npm version: $NPM_VER" && \
+    if ! echo "$NODE_VER" | grep -q "^v20\."; then \
+        echo "❌ ERROR: Node.js runtime is not 20.x. Got: $NODE_VER" && \
+        echo "   This will cause WebSocket server startup failures" && \
+        exit 1; \
+    fi && \
+    echo "✅ Node.js 20.x runtime verified for WebSocket server"
+
+# Note: We copy node_modules from the build stage to avoid needing to run npm install
+# in the production stage. We need Node.js 20.x runtime for running the WebSocket server.
+# TypeScript (tsc) is included in node_modules from the build stage, so rebuilds at runtime will work.
+# If dependencies are missing, the init-and-run-worker-websocket.sh script will run npm install as a fallback.
+
+WORKDIR /app
+
+# Compile Python bytecode for better performance
+RUN python -m compileall /app/superset
+
+# Set ownership
+RUN chown -R superset:superset /app
+
+# Health check - check Celery worker is running
+# Note: No HTTP endpoint, so we check if celery process is running
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD pgrep -f "celery.*worker" > /dev/null || exit 1
+
+# Switch to superset user
+USER superset
+
+# Expose WebSocket port only (Flask runs in separate pod)
+EXPOSE ${WEBSOCKET_PORT}
+
+# Default command - starts Celery Worker + Beat + WebSocket
+CMD ["/app/init-and-run-worker-websocket.sh"]
+

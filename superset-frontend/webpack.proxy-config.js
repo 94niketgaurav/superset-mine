@@ -101,8 +101,8 @@ function copyHeaders(originalResponse, response) {
         value = Array.isArray(value) ? value : [value];
         value = value.map(x => x.replace(/Domain=[^;]+?/i, ''));
       } else if (key === 'location') {
-        // set redirects to use local URL
-        value = (value || '').replace(backend, '');
+        // set redirects to use local URL, handle /insights prefix
+        value = (value || '').replace(backend, '').replace('/insights', '');
       }
       response.setHeader(key, value);
     });

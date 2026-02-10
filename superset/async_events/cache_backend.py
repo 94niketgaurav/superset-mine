@@ -14,11 +14,14 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 import redis
 from flask_caching.backends.rediscache import RedisCache, RedisSentinelCache
 from redis.sentinel import Sentinel
+
+logger = logging.getLogger(__name__)
 
 
 class RedisCacheBackend(RedisCache):
@@ -68,7 +71,58 @@ class RedisCacheBackend(RedisCache):
         event_id: str = "*",
         maxlen: Optional[int] = None,
     ) -> str:
-        return self._cache.xadd(stream_name, event_data, event_id, maxlen)
+        # CRITICAL: Redis XADD maxlen must be passed as keyword argument
+        # Ensure maxlen is a positive integer if provided
+        # KVRocks may not support approximate parameter, so we omit it
+        validated_maxlen = None
+        if maxlen is not None:
+            try:
+                # Handle empty string, whitespace, or other falsy string values
+                maxlen_str = str(maxlen).strip()
+                if not maxlen_str:
+                    validated_maxlen = None
+                else:
+                    # Convert to int, handling string, float, or None
+                    # Use float() first to handle string numbers, then int() for final conversion
+                    validated_maxlen = int(float(maxlen_str))
+                    # Ensure it's a positive integer within Redis's acceptable range
+                    if validated_maxlen <= 0:
+                        validated_maxlen = None
+                    elif validated_maxlen > 2147483647:
+                        logger.warning(
+                            f"maxlen {validated_maxlen} exceeds Redis limit, using None"
+                        )
+                        validated_maxlen = None
+            except (ValueError, TypeError, OverflowError) as e:
+                # If conversion fails, don't use maxlen
+                logger.warning(
+                    f"Failed to convert maxlen {maxlen} (type: {type(maxlen).__name__}) "
+                    f"to int: {e}, using None"
+                )
+                validated_maxlen = None
+
+        # CRITICAL: KVRocks does NOT support MAXLEN in XADD command
+        # Even though maxlen is a valid integer, KVRocks returns "value is not an integer or out of range"
+        # This is a known limitation of KVRocks - it doesn't support stream trimming via MAXLEN
+        # Solution: Always skip maxlen for KVRocks compatibility
+        # Streams will grow unbounded, but this is acceptable for async query events
+        # If stream size becomes an issue, implement manual trimming via XTRIM or periodic cleanup
+
+        # For now, always call without maxlen to ensure compatibility with KVRocks
+        # TODO: Add Redis version detection or KVRocks detection to conditionally enable maxlen
+        # For standard Redis, maxlen works fine, but KVRocks requires this workaround
+
+        if validated_maxlen is not None:
+            # Log that we're skipping maxlen for KVRocks compatibility
+            logger.debug(
+                f"Redis xadd call: stream={stream_name}, "
+                f"maxlen={validated_maxlen} (skipping for KVRocks compatibility), "
+                f"event_id={event_id}, "
+                f"event_data_keys={list(event_data.keys())}"
+            )
+
+        # Always call without maxlen for KVRocks compatibility
+        return self._cache.xadd(stream_name, event_data, id=event_id)
 
     def xrange(
         self,
@@ -79,6 +133,96 @@ class RedisCacheBackend(RedisCache):
     ) -> List[Any]:
         count = count or self.MAX_EVENT_COUNT
         return self._cache.xrange(stream_name, start, end, count)
+
+    def xreadgroup(
+        self,
+        group_name: str,
+        consumer_name: str,
+        streams: Dict[str, str],
+        count: Optional[int] = None,
+        block: Optional[int] = None,
+        noack: bool = False,
+    ) -> List[Any]:
+        """
+        Read from Redis Stream using consumer group for exactly-once delivery.
+        This ensures multiple consumers don't process the same event.
+
+        Args:
+            group_name: Consumer group name (e.g., 'superset-async-consumers')
+            consumer_name: Unique consumer name (e.g., pod hostname)
+            streams: Dict mapping stream names to IDs (use '>' for new messages)
+            count: Max number of messages to read
+            block: Block for N milliseconds (None = don't block)
+            noack: Don't require ACK (auto-acknowledge)
+
+        Returns:
+            List of [stream_name, [(message_id, data), ...]]
+        """
+        count = count or self.MAX_EVENT_COUNT
+        try:
+            return self._cache.xreadgroup(
+                groupname=group_name,
+                consumername=consumer_name,
+                streams=streams,
+                count=count,
+                block=block,
+                noack=noack,
+            )
+        except redis.ResponseError as e:
+            if "NOGROUP" in str(e):
+                logger.warning(
+                    f"Consumer group '{group_name}' does not exist for stream. "
+                    f"Falling back to XRANGE for backward compatibility."
+                )
+                # Fallback to xrange if group doesn't exist
+                # This maintains backward compatibility
+                stream_name = list(streams.keys())[0]
+                start_id = streams[stream_name]
+                if start_id == '>':
+                    start_id = '-'  # Read from beginning if using '>' for new messages
+                return self.xrange(stream_name, start_id, '+', count)
+            raise
+
+    def xcreate_group(
+        self,
+        stream_name: str,
+        group_name: str,
+        id: str = '0',  # '0' = start from beginning, '$' = only new messages
+        mkstream: bool = True,
+    ) -> bool:
+        """
+        Create a consumer group for a stream.
+
+        Args:
+            stream_name: Stream name
+            group_name: Consumer group name
+            id: Starting ID ('0' = beginning, '$' = only new messages)
+            mkstream: Create stream if it doesn't exist
+
+        Returns:
+            True if created successfully, False if group already exists
+        """
+        try:
+            self._cache.xgroup_create(
+                name=stream_name,
+                groupname=group_name,
+                id=id,
+                mkstream=mkstream,
+            )
+            logger.info(
+                f"✅ Created consumer group '{group_name}' for stream '{stream_name}'"
+            )
+            return True
+        except redis.ResponseError as e:
+            if "BUSYGROUP" in str(e):
+                logger.debug(
+                    f"Consumer group '{group_name}' already exists for stream '{stream_name}'"
+                )
+                return False
+            logger.error(
+                f"❌ Failed to create consumer group '{group_name}' for stream '{stream_name}': {e}"
+            )
+            raise
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "RedisCacheBackend":
@@ -184,7 +328,58 @@ class RedisSentinelCacheBackend(RedisSentinelCache):
         event_id: str = "*",
         maxlen: Optional[int] = None,
     ) -> str:
-        return self._cache.xadd(stream_name, event_data, event_id, maxlen)
+        # CRITICAL: Redis XADD maxlen must be passed as keyword argument
+        # Ensure maxlen is a positive integer if provided
+        # KVRocks may not support approximate parameter, so we omit it
+        validated_maxlen = None
+        if maxlen is not None:
+            try:
+                # Handle empty string, whitespace, or other falsy string values
+                maxlen_str = str(maxlen).strip()
+                if not maxlen_str:
+                    validated_maxlen = None
+                else:
+                    # Convert to int, handling string, float, or None
+                    # Use float() first to handle string numbers, then int() for final conversion
+                    validated_maxlen = int(float(maxlen_str))
+                    # Ensure it's a positive integer within Redis's acceptable range
+                    if validated_maxlen <= 0:
+                        validated_maxlen = None
+                    elif validated_maxlen > 2147483647:
+                        logger.warning(
+                            f"maxlen {validated_maxlen} exceeds Redis limit, using None"
+                        )
+                        validated_maxlen = None
+            except (ValueError, TypeError, OverflowError) as e:
+                # If conversion fails, don't use maxlen
+                logger.warning(
+                    f"Failed to convert maxlen {maxlen} (type: {type(maxlen).__name__}) "
+                    f"to int: {e}, using None"
+                )
+                validated_maxlen = None
+
+        # CRITICAL: KVRocks does NOT support MAXLEN in XADD command
+        # Even though maxlen is a valid integer, KVRocks returns "value is not an integer or out of range"
+        # This is a known limitation of KVRocks - it doesn't support stream trimming via MAXLEN
+        # Solution: Always skip maxlen for KVRocks compatibility
+        # Streams will grow unbounded, but this is acceptable for async query events
+        # If stream size becomes an issue, implement manual trimming via XTRIM or periodic cleanup
+        
+        # For now, always call without maxlen to ensure compatibility with KVRocks
+        # TODO: Add Redis version detection or KVRocks detection to conditionally enable maxlen
+        # For standard Redis, maxlen works fine, but KVRocks requires this workaround
+        
+        if validated_maxlen is not None:
+            # Log that we're skipping maxlen for KVRocks compatibility
+            logger.debug(
+                f"Redis xadd call: stream={stream_name}, "
+                f"maxlen={validated_maxlen} (skipping for KVRocks compatibility), "
+                f"event_id={event_id}, "
+                f"event_data_keys={list(event_data.keys())}"
+            )
+        
+        # Always call without maxlen for KVRocks compatibility
+        return self._cache.xadd(stream_name, event_data, id=event_id)
 
     def xrange(
         self,
@@ -195,6 +390,96 @@ class RedisSentinelCacheBackend(RedisSentinelCache):
     ) -> List[Any]:
         count = count or self.MAX_EVENT_COUNT
         return self._cache.xrange(stream_name, start, end, count)
+
+    def xreadgroup(
+        self,
+        group_name: str,
+        consumer_name: str,
+        streams: Dict[str, str],
+        count: Optional[int] = None,
+        block: Optional[int] = None,
+        noack: bool = False,
+    ) -> List[Any]:
+        """
+        Read from Redis Stream using consumer group for exactly-once delivery.
+        This ensures multiple consumers don't process the same event.
+
+        Args:
+            group_name: Consumer group name (e.g., 'superset-async-consumers')
+            consumer_name: Unique consumer name (e.g., pod hostname)
+            streams: Dict mapping stream names to IDs (use '>' for new messages)
+            count: Max number of messages to read
+            block: Block for N milliseconds (None = don't block)
+            noack: Don't require ACK (auto-acknowledge)
+
+        Returns:
+            List of [stream_name, [(message_id, data), ...]]
+        """
+        count = count or self.MAX_EVENT_COUNT
+        try:
+            return self._cache.xreadgroup(
+                groupname=group_name,
+                consumername=consumer_name,
+                streams=streams,
+                count=count,
+                block=block,
+                noack=noack,
+            )
+        except redis.ResponseError as e:
+            if "NOGROUP" in str(e):
+                logger.warning(
+                    f"Consumer group '{group_name}' does not exist for stream. "
+                    f"Falling back to XRANGE for backward compatibility."
+                )
+                # Fallback to xrange if group doesn't exist
+                # This maintains backward compatibility
+                stream_name = list(streams.keys())[0]
+                start_id = streams[stream_name]
+                if start_id == '>':
+                    start_id = '-'  # Read from beginning if using '>' for new messages
+                return self.xrange(stream_name, start_id, '+', count)
+            raise
+
+    def xcreate_group(
+        self,
+        stream_name: str,
+        group_name: str,
+        id: str = '0',  # '0' = start from beginning, '$' = only new messages
+        mkstream: bool = True,
+    ) -> bool:
+        """
+        Create a consumer group for a stream.
+
+        Args:
+            stream_name: Stream name
+            group_name: Consumer group name
+            id: Starting ID ('0' = beginning, '$' = only new messages)
+            mkstream: Create stream if it doesn't exist
+
+        Returns:
+            True if created successfully, False if group already exists
+        """
+        try:
+            self._cache.xgroup_create(
+                name=stream_name,
+                groupname=group_name,
+                id=id,
+                mkstream=mkstream,
+            )
+            logger.info(
+                f"✅ Created consumer group '{group_name}' for stream '{stream_name}'"
+            )
+            return True
+        except redis.ResponseError as e:
+            if "BUSYGROUP" in str(e):
+                logger.debug(
+                    f"Consumer group '{group_name}' already exists for stream '{stream_name}'"
+                )
+                return False
+            logger.error(
+                f"❌ Failed to create consumer group '{group_name}' for stream '{stream_name}': {e}"
+            )
+            raise
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "RedisSentinelCacheBackend":

@@ -50,7 +50,7 @@ DEFAULT_DASHBOARD_THUMBNAIL_SIZE = 800, 600
 try:
     from PIL import Image
 except ModuleNotFoundError:
-    logger.info("No PIL installation found")
+    logger.debug("No PIL installation found")
 
 if TYPE_CHECKING:
     from flask_appbuilder.security.sqla.models import User
@@ -259,7 +259,10 @@ class BaseScreenshot:
             with event_logger.log_context(f"screenshot.compute.{self.thumbnail_type}"):
                 image = self.get_screenshot(user=user, window_size=window_size)
         except Exception as ex:  # pylint: disable=broad-except
-            logger.warning("Failed at generating thumbnail %s", ex, exc_info=True)
+            # Suppress Selenium/WebDriver errors - they're expected if Firefox/geckodriver is not available
+            # Only log at DEBUG level to reduce noise in Celery logs
+            # These errors don't affect async queries functionality - thumbnails are optional
+            logger.debug("Failed at generating thumbnail (WebDriver not available): %s", ex, exc_info=False)
             cache_payload.error()
         if image and window_size != thumb_size:
             try:

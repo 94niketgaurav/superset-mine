@@ -39,17 +39,112 @@ function tryParsePayload(payload: Payload) {
 
 /**
  * Try appending search params to an URL if needed.
+ * CRITICAL: If partialUrl is already a full URL, use it directly.
+ * Only use window.location.href as base if partialUrl is a relative path.
  */
 function getFullUrl(partialUrl: string, params: CallApi['searchParams']) {
+  // DEBUG: Log input to trace where malformed URLs come from
+  // Only log if it's malformed (contains /https// or /http//), NOT normal full URLs
+  if (typeof partialUrl === 'string' && (partialUrl.includes('/https//') || partialUrl.includes('/http//'))) {
+    console.error('🔍 [getFullUrl] INPUT partialUrl is malformed:', {
+      partialUrl,
+      params,
+      windowLocation: window.location.href,
+      windowPathname: window.location.pathname,
+      stackTrace: new Error().stack,
+    });
+  }
+  
+  // CRITICAL: Fix malformed URLs FIRST, even if it's already a full URL
+  // Pattern: https://domain/https//domain/path or /path/to/page/https//domain.com/path
+  if (typeof partialUrl === 'string' && (partialUrl.includes('/https//') || partialUrl.includes('/http//') || 
+      partialUrl.includes('/https://') || partialUrl.includes('/http://'))) {
+    console.error('⚠️ [getFullUrl] Detected malformed partialUrl:', partialUrl);
+    console.error('    Stack trace:', new Error().stack);
+    // Find the LAST occurrence of /insights/api/ (the actual API path)
+    // The malformed URL pattern is: /insights/chart/list/https//domain.com/insights/api/v1/...
+    // or: https://domain/https//domain/insights/api/v1/...
+    // We need to extract from the LAST /insights/api/ onwards
+    const apiPathPattern = '/insights/api/';
+    const lastApiIndex = partialUrl.lastIndexOf(apiPathPattern);
+    if (lastApiIndex >= 0) {
+      // Extract everything from /insights/api/ onwards (including query string)
+      const originalPartialUrl = partialUrl;
+      partialUrl = partialUrl.substring(lastApiIndex);
+      console.error(`    ✅ Fixed partialUrl: ${originalPartialUrl} → ${partialUrl}`);
+    } else {
+      // Fallback: try to find the last /insights/ (but prefer /insights/api/)
+      const insightsIndices: number[] = [];
+      let searchIndex = 0;
+      while ((searchIndex = partialUrl.indexOf('/insights/', searchIndex)) >= 0) {
+        insightsIndices.push(searchIndex);
+        searchIndex += 1;
+      }
+      if (insightsIndices.length > 0) {
+        // Use the LAST occurrence of /insights/ (should be the API path)
+        const lastInsightsIndex = insightsIndices[insightsIndices.length - 1];
+        const originalPartialUrl = partialUrl;
+        partialUrl = partialUrl.substring(lastInsightsIndex);
+        console.error(`    ✅ Fixed partialUrl (fallback /insights/): ${originalPartialUrl} → ${partialUrl}`);
+      } else {
+        // Last resort: try to find /api/
+        const apiIndex = partialUrl.lastIndexOf('/api/');
+        if (apiIndex >= 0) {
+          const originalPartialUrl = partialUrl;
+          partialUrl = partialUrl.substring(apiIndex);
+          console.error(`    ✅ Fixed partialUrl (last resort /api/): ${originalPartialUrl} → ${partialUrl}`);
+        } else {
+          console.error('    ❌ Could not fix malformed partialUrl');
+        }
+      }
+    }
+    // Reconstruct as full URL using current origin (not window.location.href which includes path)
+    // CRITICAL: window.location.protocol already includes colon (e.g., "https:"), use it directly
+    const protocol = window.location.protocol;
+    const host = window.location.hostname;
+    partialUrl = `${protocol}//${host}${partialUrl}`;
+    console.error(`    ✅ Reconstructed full URL: ${partialUrl}`);
+    // Return the fixed URL immediately (don't check if it's a full URL again)
+    return partialUrl;
+  }
+  
+  // CRITICAL: If partialUrl is already a full URL (and not malformed), use it directly
+  if (partialUrl.startsWith('http://') || partialUrl.startsWith('https://')) {
+    if (params) {
+      // Full URL with search params - append them
+      try {
+        const url = new URL(partialUrl);
+        const search =
+          params instanceof URLSearchParams ? params : new URLSearchParams(params);
+        // Append search params (don't override existing ones)
+        for (const [key, value] of search.entries()) {
+          url.searchParams.append(key, value);
+        }
+        return url.href;
+      } catch (e) {
+        // Invalid URL format - return as-is
+        console.warn('⚠️ [getFullUrl] Invalid full URL format:', partialUrl, e);
+        return partialUrl;
+      }
+    }
+    return partialUrl;
+  }
+  
+  // Relative path - use window.location.href as base
+  // CRITICAL: Use window.location.origin instead of window.location.href to avoid including pathname
+  // This prevents malformed URLs when partialUrl contains protocol patterns
+  const baseUrl = window.location.origin; // e.g., "https://testinsights.314ecorp.tech"
+  
   if (params) {
-    const url = new URL(partialUrl, window.location.href);
+    const url = new URL(partialUrl, baseUrl);
     const search =
       params instanceof URLSearchParams ? params : new URLSearchParams(params);
     // will completely override any existing search params
     url.search = search.toString();
     return url.href;
   }
-  return partialUrl;
+  // Convert relative path to full URL
+  return new URL(partialUrl, baseUrl).href;
 }
 
 /**
@@ -76,7 +171,7 @@ export default async function callApi({
   searchParams,
 }: CallApi): Promise<Response> {
   const fetchWithRetry = fetchRetry(fetch, fetchRetryOptions);
-  const url = `${getFullUrl(url_, searchParams)}`;
+  const url = getFullUrl(url_, searchParams);
 
   const request = {
     body,

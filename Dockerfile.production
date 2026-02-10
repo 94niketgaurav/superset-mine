@@ -1,0 +1,192 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+######################################################################
+# Production Dockerfile for Superset with /insights URL prefix
+######################################################################
+ARG PY_VER=3.11.13-slim-bookworm
+ARG BUILDPLATFORM=${BUILDPLATFORM:-amd64}
+
+######################################################################
+# Frontend build stage
+######################################################################
+FROM --platform=${BUILDPLATFORM} node:20-bookworm-slim AS superset-node
+
+# Install system dependencies required for node-gyp
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    python3 \
+    zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app/superset-frontend
+
+# Create necessary folders to avoid errors in subsequent steps
+RUN mkdir -p /app/superset/static/assets \
+             /app/superset/translations
+
+# Copy package files for dependency installation
+COPY superset-frontend/package.json superset-frontend/package-lock.json ./
+
+# Install dependencies with proper Node.js memory settings
+ENV NODE_OPTIONS="--max_old_space_size=16384"
+# Enable Chrome/Chromium download for screenshots, PDF exports, alerts, and reports
+ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=false
+ENV PUPPETEER_SKIP_DOWNLOAD=false
+RUN npm ci --legacy-peer-deps --no-audit
+
+# Copy frontend source
+COPY superset-frontend/ ./
+
+# Build frontend with insights URL prefix
+ENV ASSET_BASE_URL="/insights"
+# CRITICAL: Explicitly set ASSET_BASE_URL in RUN command to ensure /insights prefix
+RUN export ASSET_BASE_URL="/insights" && npm run build
+
+# Copy translation files if needed
+COPY superset/translations /app/superset/translations
+
+######################################################################
+# Python base stage
+######################################################################
+FROM python:${PY_VER} AS python-base
+
+ARG SUPERSET_HOME="/app/superset_home"
+ENV SUPERSET_HOME=${SUPERSET_HOME}
+
+RUN mkdir -p $SUPERSET_HOME
+RUN useradd --user-group -d ${SUPERSET_HOME} -m --no-log-init --shell /bin/bash superset \
+    && chmod -R 1777 $SUPERSET_HOME \
+    && chown -R superset:superset $SUPERSET_HOME
+
+# Install uv for faster package management
+RUN pip install --no-cache-dir --upgrade uv
+
+# Create virtual environment
+RUN uv venv /app/.venv
+ENV PATH="/app/.venv/bin:${PATH}"
+
+######################################################################
+# Production stage
+######################################################################
+FROM python-base AS production
+
+ENV SUPERSET_HOME="/app/superset_home" \
+    HOME="/app/superset_home" \
+    SUPERSET_ENV="production" \
+    FLASK_APP="superset.app:create_app()" \
+    PYTHONPATH="/app/pythonpath:/app" \
+    SUPERSET_PORT="8088"
+
+WORKDIR /app
+
+# Install system dependencies including build tools for Python packages
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    curl \
+    vim \
+    libsasl2-dev \
+    libsasl2-modules-gssapi-mit \
+    libpq-dev \
+    libpq5 \
+    libldap2-dev \
+    libldap-common \
+    libldap-2.5-0 \
+    default-libmysqlclient-dev \
+    libmariadb3 \
+    pkg-config \
+    postgresql-client \
+    && rm -rf /var/lib/apt/lists/*
+
+# Set up necessary directories
+RUN mkdir -p \
+      ${PYTHONPATH} \
+      superset/static \
+      requirements \
+      superset-frontend \
+      apache_superset.egg-info \
+    && touch superset/static/version_info.json
+
+# Copy required files for Python build
+COPY pyproject.toml setup.py MANIFEST.in README.md ./
+COPY superset-frontend/package.json superset-frontend/
+COPY requirements/ requirements/
+
+# Install Python dependencies
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install -r requirements/base.txt
+
+# Install database drivers and additional dependencies
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install \
+    psycopg2-binary \
+    flask-cors==4.0.0 \
+    mysqlclient \
+    pymysql
+
+# Copy application files
+COPY superset/ superset/
+COPY custom_superset_config.py ./
+COPY wsgi_with_prefix.py ./
+COPY init-and-run.sh ./
+
+# Install Superset
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    uv pip install .
+
+# Install Playwright and optionally setup headless browsers
+ARG INCLUDE_CHROMIUM="true"
+ARG INCLUDE_FIREFOX="false"
+RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    if [ "$INCLUDE_CHROMIUM" = "true" ] || [ "$INCLUDE_FIREFOX" = "true" ]; then \
+        uv pip install playwright && \
+        playwright install-deps && \
+        if [ "$INCLUDE_CHROMIUM" = "true" ]; then playwright install chromium; fi && \
+        if [ "$INCLUDE_FIREFOX" = "true" ]; then playwright install firefox; fi; \
+    else \
+        echo "Skipping browser installation"; \
+    fi
+
+# Copy built frontend assets from the frontend stage
+COPY --from=superset-node /app/superset/static/assets superset/static/assets
+
+# Copy built frontend translations from the frontend stage
+COPY --from=superset-node /app/superset/translations superset/translations
+
+# Fix Flask-AppBuilder static files symlink to point to correct subdirectory
+RUN mkdir -p superset/static && \
+    ln -sf /app/.venv/lib/python3.11/site-packages/flask_appbuilder/static/appbuilder superset/static/appbuilder
+
+
+# Compile Python bytecode for better performance
+RUN python -m compileall /app/superset
+
+# Set ownership
+RUN chown -R superset:superset /app
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD curl -f "http://localhost:${SUPERSET_PORT}/health" || exit 1
+
+# Switch to superset user
+USER superset
+
+# Expose port
+EXPOSE ${SUPERSET_PORT}
+
+# Default command
+CMD ["/app/init-and-run.sh"]

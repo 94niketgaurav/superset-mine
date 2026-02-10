@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import contextlib
+import logging
 import re
 from datetime import datetime
 from decimal import Decimal
@@ -43,6 +44,8 @@ from superset.db_engine_specs.base import BaseEngineSpec, BasicParametersMixin
 from superset.errors import SupersetErrorType
 from superset.models.sql_lab import Query
 from superset.utils.core import GenericDataType
+
+logger = logging.getLogger(__name__)
 
 # Regular expressions to catch custom errors
 CONNECTION_ACCESS_DENIED_REGEX = re.compile(
@@ -220,7 +223,14 @@ class MySQLEngineSpec(BasicParametersMixin, BaseEngineSpec):
         )
 
         if schema:
-            uri = uri.set(database=parse.quote(schema, safe=""))
+            # Only use catalog.schema format for "analytics" catalog
+            # This allows SHOW FULL TABLES FROM to work with qualified schema names
+            # for analytics.jeeves specifically
+            if catalog and catalog == "analytics":
+                database_name = f"{catalog}.{schema}"
+            else:
+                database_name = schema
+            uri = uri.set(database=parse.quote(database_name, safe=""))
 
         return uri, new_connect_args
 
@@ -298,3 +308,64 @@ class MySQLEngineSpec(BasicParametersMixin, BaseEngineSpec):
             return False
 
         return True
+
+    @classmethod
+    def get_table_names(
+        cls,
+        database: Any,
+        inspector: Any,
+        schema: str | None,
+    ) -> set[str]:
+        """
+        Get all the real table names within the specified schema.
+
+        For MySQL, when catalog "analytics" is provided, we use catalog.schema format
+        (e.g., analytics.jeeves) in SHOW FULL TABLES FROM query.
+
+        :param database: The database to inspect (may be None)
+        :param inspector: The SQLAlchemy inspector
+        :param schema: The schema to inspect
+        :returns: The physical table names
+        """
+        # Check if we're using the "analytics" catalog
+        # Only apply catalog.schema logic for analytics catalog
+        use_qualified_schema = False
+        qualified_schema = schema
+
+        try:
+            # Check if the connection URL has catalog.schema format (analytics.schema)
+            if hasattr(inspector, "bind") and hasattr(inspector.bind, "url"):
+                db_url = inspector.bind.url
+                if db_url.database:
+                    db_name = parse.unquote(db_url.database)
+                    # Check if it's analytics.schema format
+                    if db_name.startswith("analytics.") and "." in db_name:
+                        use_qualified_schema = True
+                        qualified_schema = db_name
+        except Exception as ex:  # pylint: disable=broad-except
+            # Log but don't fail - fall back to standard behavior
+            logger.debug("Error checking connection URL for catalog: %s", ex)
+
+        try:
+            if use_qualified_schema and qualified_schema:
+                # Use the qualified schema (analytics.schema) for SHOW FULL TABLES FROM
+                tables = set(inspector.get_table_names(qualified_schema))
+            else:
+                # Standard behavior: use schema as-is
+                tables = set(inspector.get_table_names(schema))
+        except Exception as ex:
+            # If qualified format fails, try with just the schema part
+            if use_qualified_schema and qualified_schema and "." in qualified_schema:
+                try:
+                    _, schema_part = qualified_schema.split(".", 1)
+                    tables = set(inspector.get_table_names(schema_part))
+                except Exception:
+                    raise cls.get_dbapi_mapped_exception(ex) from ex
+            else:
+                raise cls.get_dbapi_mapped_exception(ex) from ex
+
+        # Remove schema prefix from table names if needed
+        if schema and cls.try_remove_schema_from_table_name:
+            # Use the original schema (not qualified) for pattern matching
+            tables = {re.sub(f"^{schema}\\.", "", table) for table in tables}
+        return tables

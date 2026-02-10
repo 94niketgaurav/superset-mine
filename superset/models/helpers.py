@@ -983,6 +983,12 @@ class ExploreMixin:  # pylint: disable=too-many-public-methods
                 col.name = f"{col.name}__"
 
     def exc_query(self, qry: Any) -> QueryResult:
+        logger.info(
+            f"🔍 Query.exc_query called: Query(id={self.id}, "
+            f"status={getattr(self, 'status', 'unknown')}, "
+            f"database_id={getattr(self, 'database_id', 'unknown')})"
+        )
+
         qry_start_dttm = datetime.now()
         query_str_ext = self.get_query_str_extended(qry)
         sql = query_str_ext.sql
@@ -1014,17 +1020,30 @@ class ExploreMixin:  # pylint: disable=too-many-public-methods
             return df
 
         try:
+            logger.info(
+                f"📊 Executing Query.exc_query: Query(id={self.id}), "
+                f"sql_length={len(sql)}, schema={self.schema}"
+            )
             df = self.database.get_df(
                 sql,
                 self.catalog,
                 self.schema,
                 mutator=assign_column_label,
             )
+            logger.info(
+                f"✅ Query.exc_query completed: Query(id={self.id}), "
+                f"rows={len(df)}, columns={len(df.columns) if not df.empty else 0}"
+            )
         except Exception as ex:  # pylint: disable=broad-except
             df = pd.DataFrame()
             status = QueryStatus.FAILED
-            logger.warning(
-                "Query %s on schema %s failed", sql, self.schema, exc_info=True
+            # Log query failure at INFO level (no full traceback to reduce noise)
+            # Full traceback is available in Celery's task error logging if needed
+            error_msg = utils.error_msg_from_exception(ex)
+            logger.error(
+                f"❌ Query.exc_query failed: Query(id={self.id}), "
+                f"schema={self.schema}, error={error_msg[:200]}",
+                exc_info=True
             )
             db_engine_spec = self.db_engine_spec
             errors = [
@@ -1032,13 +1051,20 @@ class ExploreMixin:  # pylint: disable=too-many-public-methods
             ]
             error_message = utils.error_msg_from_exception(ex)
 
+        duration = datetime.now() - qry_start_dttm
+        logger.info(
+            f"✅ Query.exc_query returning result: Query(id={self.id}), "
+            f"status={status}, duration={duration.total_seconds():.2f}s, "
+            f"rows={len(df)}, errors={len(errors) if errors else 0}"
+        )
+
         return QueryResult(
             applied_template_filters=query_str_ext.applied_template_filters,
             applied_filter_columns=query_str_ext.applied_filter_columns,
             rejected_filter_columns=query_str_ext.rejected_filter_columns,
             status=status,
             df=df,
-            duration=datetime.now() - qry_start_dttm,
+            duration=duration,
             query=sql,
             errors=errors,
             error_message=error_message,
@@ -1125,7 +1151,37 @@ class ExploreMixin:  # pylint: disable=too-many-public-methods
             metric_column = metric.get("column") or {}
             column_name = cast(str, metric_column.get("column_name"))
             sqla_column = sa.column(column_name)
-            sqla_metric = self.sqla_aggregations[metric["aggregate"]](sqla_column)
+
+            # CRITICAL: Handle JSONB columns for PostgreSQL
+            # PostgreSQL cannot directly apply numeric aggregations
+            # (SUM, AVG) to JSONB columns. We need to cast JSONB to numeric first
+            aggregate_name = metric["aggregate"]
+            numeric_aggregations = {"SUM", "AVG", "MIN", "MAX"}
+
+            if aggregate_name in numeric_aggregations:
+                # Check if column is JSONB type (for PostgreSQL)
+                column_obj = columns_by_name.get(column_name)
+                if column_obj and column_obj.type:
+                    column_type = str(column_obj.type).upper()
+                    # Check for JSONB (PostgreSQL) or JSON types that need casting
+                    is_jsonb = (
+                        "JSONB" in column_type
+                        or (
+                            "JSON" in column_type
+                            and self.database.backend in ("postgresql", "postgres")
+                        )
+                    )
+                    if is_jsonb:
+                        # Cast JSONB to numeric before applying aggregation
+                        # PostgreSQL will handle the cast if JSONB contains numeric
+                        # values. Use PostgreSQL-specific cast: column::NUMERIC
+                        sqla_column = literal_column(f"{column_name}::NUMERIC")
+                        logger.debug(
+                            f"⚠️ Casting JSONB column '{column_name}' to NUMERIC "
+                            f"for {aggregate_name} aggregation"
+                        )
+
+            sqla_metric = self.sqla_aggregations[aggregate_name](sqla_column)
         elif expression_type == utils.AdhocMetricExpressionType.SQL:
             expression = self._process_sql_expression(
                 expression=metric["sqlExpression"],

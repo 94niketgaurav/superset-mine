@@ -52,7 +52,7 @@ if (typeof window !== 'undefined') {
 // Configure feature flags
 initFeatureFlags(bootstrapData.common.feature_flags);
 
-// Setup SupersetClient
+// Setup SupersetClient - this handles URL prefix configuration automatically
 setupClient();
 
 setupColors(

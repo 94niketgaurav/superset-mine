@@ -25,6 +25,7 @@ function getDomainsConfig() {
     return [];
   }
 
+  // CRITICAL: Always start with current hostname to preserve subdomain
   const availableDomains = new Set([window.location.hostname]);
 
   // don't do domain sharding if a certain query param is set
@@ -41,12 +42,28 @@ function getDomainsConfig() {
   // eslint-disable-next-line camelcase
   initFeatureFlags(bootstrapData.common.feature_flags);
 
+  // CRITICAL: Only add SUPERSET_WEBSERVER_DOMAINS if they're different from current hostname
+  // This prevents overriding the current subdomain with a different domain
   if (bootstrapData?.common?.conf?.SUPERSET_WEBSERVER_DOMAINS) {
     bootstrapData.common.conf.SUPERSET_WEBSERVER_DOMAINS.forEach(hostName => {
-      availableDomains.add(hostName);
+      // Only add if it's different from current hostname (for domain sharding)
+      // But ensure current hostname is always first in the array
+      if (hostName !== window.location.hostname) {
+        availableDomains.add(hostName);
+      }
     });
   }
-  return Array.from(availableDomains);
+  
+  // CRITICAL: Ensure current hostname is always first in the array
+  // This ensures getHostName() returns current hostname when currentIndex=0
+  const domainsArray = Array.from(availableDomains);
+  const currentIndex = domainsArray.indexOf(window.location.hostname);
+  if (currentIndex > 0) {
+    // Move current hostname to front
+    domainsArray.splice(currentIndex, 1);
+    domainsArray.unshift(window.location.hostname);
+  }
+  return domainsArray;
 }
 
 export const availableDomains = getDomainsConfig();

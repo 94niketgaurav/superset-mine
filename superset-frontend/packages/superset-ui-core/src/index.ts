@@ -30,9 +30,10 @@ export * from './dimension';
 export * from './color';
 export * from './style';
 export * from './validator';
+// Export SafeMarkdown explicitly to avoid conflicts with constants
+export { SafeMarkdown } from './components';
 export * from './chart';
 export * from './chart-composition';
-export * from './components';
 export * from './math-expression';
 export * from './ui-overrides';
 export * from './hooks';

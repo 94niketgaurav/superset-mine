@@ -184,7 +184,7 @@ class QueryCacheManager:
                     error_msg_from_exception(ex),
                     exc_info=True,
                 )
-            logger.debug("Serving from cache")
+            # Serving from cache (debug log removed to reduce noise)
 
         if force_cached and not query_cache.is_loaded:
             logger.warning(

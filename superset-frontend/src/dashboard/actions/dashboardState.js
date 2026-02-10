@@ -1004,6 +1004,10 @@ export const updateDashboardLabelsColor = renderedChartIds => (_, getState) => {
       const sharedLabelsSet = new Set(sharedLabelsColors);
       renderedChartIds.forEach(id => {
         const chart = charts[id];
+        // CRITICAL: Guard against undefined chart
+        if (!chart) {
+          return;
+        }
         const formData = chart.form_data || chart.latestQueryFormData;
         // ensure charts have their original color scheme always available
         labelsColorMapInstance.setOwnColorScheme(

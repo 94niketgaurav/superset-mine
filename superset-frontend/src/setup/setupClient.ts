@@ -41,12 +41,28 @@ function getDefaultConfiguration(): ClientConfig {
 }
 
 export default function setupClient(customConfig: Partial<ClientConfig> = {}) {
-  SupersetClient.configure({
-    ...getDefaultConfiguration(),
+  const defaultConfig = getDefaultConfiguration();
+
+  // Always use /insights prefix for all API calls
+  // This ensures no 302 redirects are needed
+  const config = {
+    ...defaultConfig,
+    baseUrl: '/insights',  // HARDCODED: Always use /insights prefix, no overrides
     ...customConfig,
-  })
-    .init()
-    .catch(error => {
-      logging.warn('Error initializing SupersetClient', error);
-    });
+  };
+
+  // Removed debug logs - only log errors
+
+  // Configure SupersetClient synchronously first
+  SupersetClient.configure(config);
+
+  // Initialize synchronously to ensure it's ready before other code runs
+  try {
+    SupersetClient.init();
+
+    // Removed debug logs - only log errors
+  } catch (error) {
+    logging.warn('Error initializing SupersetClient', error);
+    console.error('❌ Failed to initialize SupersetClient:', error);
+  }
 }
