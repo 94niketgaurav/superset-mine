@@ -18,7 +18,6 @@ import io
 from datetime import datetime
 
 import numpy as np
-import pandas as pd
 import pytest
 from werkzeug.datastructures import FileStorage
 
@@ -877,80 +876,3 @@ def test_csv_reader_error_detection_improvements_summary():
     assert "Cannot convert column 'Age' to int64" in error_msg
     assert "Found 1 error(s):" in error_msg
     assert "Line 3: 'invalid_age' cannot be converted to int64" in error_msg
-
-
-def test_csv_reader_cast_column_types_function():
-    """Test the _cast_column_types function directly for better isolation."""
-    # Create test DataFrame
-    test_data = {
-        "name": ["Alice", "Bob", "Charlie"],
-        "age": ["25", "30", "invalid_age"],
-        "score": ["95.5", "87.2", "92.1"],
-    }
-    df = pd.DataFrame(test_data)
-
-    # Test successful casting
-    types_success = {"age": "int64", "score": "float64"}
-    kwargs = {"header": 0}
-
-    # This should work for first two rows, but we'll only test the first two
-    df_subset = df.iloc[:2].copy()
-    result_df = CSVReader._cast_column_types(df_subset, types_success, kwargs)
-
-    assert result_df["age"].dtype == "int64"
-    assert result_df["score"].dtype == "float64"
-    assert result_df.iloc[0]["age"] == 25
-    assert result_df.iloc[0]["score"] == 95.5
-
-    # Test error case
-    with pytest.raises(DatabaseUploadFailed) as ex:
-        CSVReader._cast_column_types(df, types_success, kwargs)
-
-    error_msg = str(ex.value)
-    assert "Cannot convert column 'age' to int64" in error_msg
-    assert "Found 1 error(s):" in error_msg
-    assert "Line 4: 'invalid_age' cannot be converted to int64" in error_msg
-
-
-def test_csv_reader_cast_column_types_missing_column():
-    """Test _cast_column_types with missing columns."""
-    test_data = {
-        "name": ["Alice", "Bob"],
-        "age": ["25", "30"],
-    }
-    df = pd.DataFrame(test_data)
-
-    # Try to cast a column that doesn't exist
-    types = {"age": "int64", "nonexistent": "float64"}
-    kwargs = {"header": 0}
-
-    # Should not raise an error for missing columns
-    result_df = CSVReader._cast_column_types(df, types, kwargs)
-    assert result_df["age"].dtype == "int64"
-    assert "nonexistent" not in result_df.columns
-
-
-def test_csv_reader_cast_column_types_different_numeric_types():
-    """Test _cast_column_types with various numeric types."""
-    test_data = {
-        "int32_col": ["1", "2", "3"],
-        "int64_col": ["100", "200", "300"],
-        "float32_col": ["1.5", "2.5", "3.5"],
-        "float64_col": ["10.1", "20.2", "30.3"],
-    }
-    df = pd.DataFrame(test_data)
-
-    types = {
-        "int32_col": "int32",
-        "int64_col": "int64",
-        "float32_col": "float32",
-        "float64_col": "float64",
-    }
-    kwargs = {"header": 0}
-
-    result_df = CSVReader._cast_column_types(df, types, kwargs)
-
-    assert result_df["int32_col"].dtype == "int32"
-    assert result_df["int64_col"].dtype == "int64"
-    assert result_df["float32_col"].dtype == "float32"
-    assert result_df["float64_col"].dtype == "float64"

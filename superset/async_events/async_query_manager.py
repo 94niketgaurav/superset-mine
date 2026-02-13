@@ -153,9 +153,8 @@ class AsyncQueryManager:
         self._load_explore_json_into_cache_job: Any = None
 
     def init_app(self, app: Flask) -> None:
-        config = app.config
-        cache_type = config.get("CACHE_CONFIG", {}).get("CACHE_TYPE")
-        data_cache_type = config.get("DATA_CACHE_CONFIG", {}).get("CACHE_TYPE")
+        cache_type = app.config.get("CACHE_CONFIG", {}).get("CACHE_TYPE")
+        data_cache_type = app.config.get("DATA_CACHE_CONFIG", {}).get("CACHE_TYPE")
         if cache_type in [None, "null"] or data_cache_type in [None, "null"]:
             raise Exception(  # pylint: disable=broad-exception-raised
                 """
@@ -164,23 +163,22 @@ class AsyncQueryManager:
                 """
             )
 
-        self._cache = get_cache_backend(config)
+        self._cache = get_cache_backend(app.config)
         logger.debug("Using GAQ Cache backend as %s", type(self._cache).__name__)
 
-        if len(config["GLOBAL_ASYNC_QUERIES_JWT_SECRET"]) < 32:
+        if len(app.config["GLOBAL_ASYNC_QUERIES_JWT_SECRET"]) < 32:
             raise AsyncQueryTokenException(
                 "Please provide a JWT secret at least 32 bytes long"
             )
 
-        self._stream_prefix = config["GLOBAL_ASYNC_QUERIES_REDIS_STREAM_PREFIX"]
+        self._stream_prefix = app.config["GLOBAL_ASYNC_QUERIES_REDIS_STREAM_PREFIX"]
         # Ensure stream limits are integers (convert from string if needed, handle None)
         # CRITICAL: Must be valid positive integers for Redis XADD maxlen
-        stream_limit = config.get("GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT", 1000)
+        stream_limit = app.config.get("GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT", 1000)
         try:
             if stream_limit is None:
                 self._stream_limit = 1000
             else:
-                # Handle empty string, whitespace, or other falsy string values
                 stream_limit_str = str(stream_limit).strip()
                 if not stream_limit_str:
                     self._stream_limit = 1000
@@ -196,14 +194,13 @@ class AsyncQueryManager:
             )
             self._stream_limit = 1000
 
-        stream_limit_firehose = config.get(
+        stream_limit_firehose = app.config.get(
             "GLOBAL_ASYNC_QUERIES_REDIS_STREAM_LIMIT_FIREHOSE", 10000
         )
         try:
             if stream_limit_firehose is None:
                 self._stream_limit_firehose = 10000
             else:
-                # Handle empty string, whitespace, or other falsy string values
                 stream_limit_firehose_str = str(stream_limit_firehose).strip()
                 if not stream_limit_firehose_str:
                     self._stream_limit_firehose = 10000
@@ -218,13 +215,15 @@ class AsyncQueryManager:
                 f"error: {e}, using default 10000"
             )
             self._stream_limit_firehose = 10000
-        self._jwt_cookie_name = config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_NAME"]
-        self._jwt_cookie_secure = config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_SECURE"]
-        self._jwt_cookie_samesite = config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_SAMESITE"]
-        self._jwt_cookie_domain = config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_DOMAIN"]
-        self._jwt_secret = config["GLOBAL_ASYNC_QUERIES_JWT_SECRET"]
+        self._jwt_cookie_name = app.config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_NAME"]
+        self._jwt_cookie_secure = app.config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_SECURE"]
+        self._jwt_cookie_samesite = app.config[
+            "GLOBAL_ASYNC_QUERIES_JWT_COOKIE_SAMESITE"
+        ]
+        self._jwt_cookie_domain = app.config["GLOBAL_ASYNC_QUERIES_JWT_COOKIE_DOMAIN"]
+        self._jwt_secret = app.config["GLOBAL_ASYNC_QUERIES_JWT_SECRET"]
 
-        if config["GLOBAL_ASYNC_QUERIES_REGISTER_REQUEST_HANDLERS"]:
+        if app.config["GLOBAL_ASYNC_QUERIES_REGISTER_REQUEST_HANDLERS"]:
             self.register_request_handlers(app)
 
         # pylint: disable=import-outside-toplevel

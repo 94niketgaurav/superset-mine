@@ -28,7 +28,7 @@ export * from './number-format';
 export * from './time-format';
 export * from './dimension';
 export * from './color';
-export * from './style';
+export * from './theme';
 export * from './validator';
 // Export SafeMarkdown explicitly to avoid conflicts with constants
 export { SafeMarkdown } from './components';

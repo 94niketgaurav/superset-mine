@@ -30,12 +30,12 @@ from superset.commands.database.uploaders.base import (
 
 logger = logging.getLogger(__name__)
 
-READ_CSV_CHUNK_SIZE = 1000
-ROWS_TO_READ_METADATA = 2
-
 # Fixed error limit to avoid huge payloads and poor UX given that a file
 # might contain thousands of errors.
 MAX_DISPLAYED_ERRORS = 5
+
+READ_CSV_CHUNK_SIZE = 1000
+ROWS_TO_READ_METADATA = 2
 
 
 class CSVReaderOptions(ReaderOptions, total=False):
@@ -68,11 +68,14 @@ class CSVReader(BaseDataReader):
     def _find_invalid_values_numeric(df: pd.DataFrame, column: str) -> pd.Series:
         """
         Find invalid values for numeric type conversion.
+
         Identifies rows where values cannot be converted to numeric types using
         pandas to_numeric with error coercing. Returns a boolean mask indicating
         which values are invalid (non-null but unconvertible).
+
         :param df: DataFrame containing the data
         :param column: Name of the column to check for invalid values
+
         :return: Boolean Series indicating which rows have invalid
         values for numeric conversion
         """
@@ -85,12 +88,15 @@ class CSVReader(BaseDataReader):
     ) -> pd.Series:
         """
         Find invalid values for non-numeric type conversion.
+
         Identifies rows where values cannot be converted to the specified non-numeric
         data type by attempting conversion and catching exceptions. This is used for
         string, categorical, or other non-numeric type conversions.
+
         :param df: DataFrame containing the data
         :param column: Name of the column to check for invalid values
         :param dtype: Target data type for conversion (e.g., 'string', 'category')
+
         :return: Boolean Series indicating which rows have
         invalid values for the target type
         """
@@ -113,14 +119,17 @@ class CSVReader(BaseDataReader):
     ) -> tuple[list[str], int]:
         """
         Get detailed error information for invalid values in type conversion.
+
         Extracts detailed information about conversion errors, including specific
         invalid values and their line numbers. Limits the number of detailed errors
         shown to avoid overwhelming output while providing total error count.
+
         :param df: DataFrame containing the data
         :param column: Name of the column with conversion errors
         :param dtype: Target data type that failed conversion
         :param invalid_mask: Boolean mask indicating which rows have invalid values
         :param kwargs: Additional parameters including header row information
+
         :return: Tuple containing:
             - List of formatted error detail strings (limited by MAX_DISPLAYED_ERRORS)
             - Total count of errors found
@@ -153,17 +162,20 @@ class CSVReader(BaseDataReader):
     ) -> str:
         """
         Create detailed error message for type conversion failure.
+
         Constructs a comprehensive error message that includes:
         - Column name and target type
         - Total count of errors found
         - Detailed list of first few errors with line numbers and values
         - Summary of remaining errors if exceeding display limit
+
         :param df: DataFrame containing the data
         :param column: Name of the column that failed conversion
         :param dtype: Target data type that failed
         :param invalid_mask: Boolean mask indicating which rows have invalid values
         :param kwargs: Additional parameters including header information
         :param original_error: Original exception that triggered the error handling
+
         :return: Formatted error message string ready for display to user
         """
         error_details, total_errors = CSVReader._get_error_details(
@@ -192,14 +204,17 @@ class CSVReader(BaseDataReader):
     ) -> None:
         """
         Cast a single DataFrame column to the specified data type.
+
         Attempts to convert a column to the target data type with enhanced error
         handling. For numeric types, uses pandas to_numeric for better performance
         and error detection. If conversion fails, provides detailed
         error messages including specific invalid values and their line numbers.
+
         :param df: DataFrame to modify (modified in-place)
         :param column: Name of the column to cast
         :param dtype: Target data type (e.g., 'int64', 'float64', 'string')
         :param kwargs: Additional parameters including header row information
+
         :raises DatabaseUploadFailed: If type conversion fails,
         with detailed error message
         """
@@ -235,6 +250,7 @@ class CSVReader(BaseDataReader):
         """
         Cast DataFrame columns to specified types with detailed
         error reporting.
+
         :param df: DataFrame to cast
         :param types: Dictionary mapping column names to target types
         :param kwargs: Original read_csv kwargs for line number calculation
@@ -281,7 +297,6 @@ class CSVReader(BaseDataReader):
                 # Custom types for our manual casting
                 types = custom_types if custom_types else None
 
-            df = None
             if "chunksize" in kwargs:
                 df = pd.concat(
                     pd.read_csv(
@@ -294,8 +309,10 @@ class CSVReader(BaseDataReader):
                     filepath_or_buffer=file.stream,
                     **kwargs,
                 )
+
             if types:
                 df = CSVReader._cast_column_types(df, types, kwargs)
+
             return df
         except DatabaseUploadFailed:
             raise
@@ -327,27 +344,21 @@ class CSVReader(BaseDataReader):
             "dayfirst": self._options.get("day_first", False),
             "iterator": True,
             "keep_default_na": not self._options.get("null_values"),
-            "usecols": (
-                self._options.get("columns_read")
-                if self._options.get("columns_read")  # None if an empty list
-                else None
-            ),
-            "na_values": (
-                self._options.get("null_values")
-                if self._options.get("null_values")  # None if an empty list
-                else None
-            ),
+            "usecols": self._options.get("columns_read")
+            if self._options.get("columns_read")  # None if an empty list
+            else None,
+            "na_values": self._options.get("null_values")
+            if self._options.get("null_values")  # None if an empty list
+            else None,
             "nrows": self._options.get("rows_to_read"),
             "parse_dates": self._options.get("column_dates"),
             "sep": self._options.get("delimiter", ","),
             "skip_blank_lines": self._options.get("skip_blank_lines", False),
             "skipinitialspace": self._options.get("skip_initial_space", False),
             "skiprows": self._options.get("skip_rows", 0),
-            "dtype": (
-                self._options.get("column_data_types")
-                if self._options.get("column_data_types")
-                else None
-            ),
+            "dtype": self._options.get("column_data_types")
+            if self._options.get("column_data_types")
+            else None,
         }
         return self._read_csv(file, kwargs)
 

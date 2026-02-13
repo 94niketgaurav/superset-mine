@@ -60,7 +60,7 @@ def _suppress_webdriver_error(task, exc, traceback):
 )
 def cache_chart_thumbnail(
     current_user: Optional[str],
-    chart_id: int,
+    chart_id: str,
     force: bool,
     window_size: Optional[WindowSize] = None,
     thumb_size: Optional[WindowSize] = None,
@@ -162,7 +162,6 @@ def cache_dashboard_thumbnail(
         except (RuntimeError, Exception) as ex:
             # Suppress Selenium/WebDriver errors - they're expected if Firefox/geckodriver is not available
             # These errors don't affect async queries functionality - thumbnails are optional
-            # Check if it's a WebDriver-related error
             error_msg = str(ex)
             keywords = [
                 "webdriver",
@@ -179,7 +178,6 @@ def cache_dashboard_thumbnail(
                     exc_info=False,
                 )
             else:
-                # For other errors, log at debug level but don't raise
                 logger.debug(
                     "Failed to generate dashboard thumbnail: %s",
                     ex,

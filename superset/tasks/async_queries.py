@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import logging
 import time
 from typing import Any, cast, TYPE_CHECKING
@@ -27,7 +28,11 @@ from flask_appbuilder.security.sqla.models import User
 from marshmallow import ValidationError
 
 from superset.charts.schemas import ChartDataQueryContextSchema
-from superset.exceptions import SupersetVizException
+from superset.exceptions import (
+    SupersetErrorException,
+    SupersetErrorsException,
+    SupersetVizException,
+)
 from superset.extensions import (
     async_query_manager,
     cache_manager,
@@ -233,10 +238,21 @@ def load_chart_data_into_cache(
                 async_query_manager.STATUS_ERROR,
                 errors=[{"message": f"Critical error: {error}"}],
             )
-        except Exception as update_ex:
-            logger.warning(
-                f"⚠️  Failed to update job status for job_id: {job_id}, "
-                f"update error: {update_ex}"
+        except SoftTimeLimitExceeded as ex:
+            logger.warning("A timeout occurred while loading chart data, error: %s", ex)
+            raise
+        except Exception as ex:
+            # Extract SIP-40 style errors when available
+            if isinstance(ex, SupersetErrorException):
+                errors = [dataclasses.asdict(ex.error)]
+            elif isinstance(ex, SupersetErrorsException):
+                errors = [dataclasses.asdict(error) for error in ex.errors]
+            else:
+                # Fallback for non-Superset exceptions
+                error = str(ex.message if hasattr(ex, "message") else ex)
+                errors = [{"message": error}]
+            async_query_manager.update_job(
+                job_metadata, async_query_manager.STATUS_ERROR, errors=errors
             )
         raise
 

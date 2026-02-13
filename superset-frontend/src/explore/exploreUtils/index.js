@@ -30,6 +30,7 @@ import {
 import { availableDomains } from 'src/utils/hostNamesConfig';
 import { safeStringify } from 'src/utils/safeStringify';
 import { optionLabel } from 'src/utils/common';
+import { ensureAppRoot } from 'src/utils/pathUtils';
 import { URL_PARAMS } from 'src/constants';
 import {
   DISABLE_INPUT_OPERATORS,
@@ -82,7 +83,7 @@ export function getAnnotationJsonUrl(slice_id, force) {
 
   const uri = URI(window.location.search);
   return uri
-    .pathname('/api/v1/chart/data')
+    .pathname(ensureAppRoot('/api/v1/chart/data'))
     .search({
       form_data: safeStringify({ slice_id }),
       force,
@@ -90,24 +91,26 @@ export function getAnnotationJsonUrl(slice_id, force) {
     .toString();
 }
 
-export function getURIDirectory(endpointType = 'base') {
+export function getURIDirectory(endpointType = 'base', includeAppRoot = true) {
   // Building the directory part of the URI
-  if (
-    ['full', 'json', 'csv', 'query', 'results', 'samples'].includes(
-      endpointType,
-    )
-  ) {
-    return '/superset/explore_json/';
-  }
-  return '/explore/';
+  const uri = ['full', 'json', 'csv', 'query', 'results', 'samples'].includes(
+    endpointType,
+  )
+    ? '/superset/explore_json/'
+    : '/explore/';
+  return includeAppRoot ? ensureAppRoot(uri) : uri;
 }
 
-export function mountExploreUrl(endpointType, extraSearch = {}, force = false) {
-  // CRITICAL: React Router has basename='/insights'
-  // Return paths relative to basename for React Router's history.push() compatibility
-  // Callers using window.history.pushState() should prepend /insights themselves
-  const directory = getURIDirectory(endpointType);
-  const search = {};
+export function mountExploreUrl(
+  endpointType,
+  extraSearch = {},
+  force = false,
+  includeAppRoot = true,
+) {
+  const uri = new URI('/');
+  const directory = getURIDirectory(endpointType, includeAppRoot);
+  const search = uri.search(true);
+
   Object.keys(extraSearch).forEach(key => {
     search[key] = extraSearch[key];
   });
@@ -133,7 +136,11 @@ export function getChartDataUri({ path, qs, allowDomainSharding = false }) {
   // SupersetClient.getUrl() will construct the full URL using window.location.hostname
   // This prevents malformed URLs where full URLs get appended to page paths
   let uri = new URI({
-    path: prefixedPath,
+    protocol: window.location.protocol.slice(0, -1),
+    hostname: getHostName(allowDomainSharding),
+    port: window.location.port ? window.location.port : '',
+    path: ensureAppRoot(path),
+
   });
   if (qs) {
     uri = uri.search(qs);
@@ -166,7 +173,10 @@ export function getExploreUrl({
   // eslint-disable-next-line no-param-reassign
   delete formData.label_colors;
 
-  let uri = getChartDataUri({ path: '/', allowDomainSharding });
+  let uri = getChartDataUri({
+    path: '/',
+    allowDomainSharding,
+  });
   if (curUrl) {
     // CRITICAL: If curUrl is a full URL, extract only the search params
     // Don't use the full URL as it could cause malformed URLs
@@ -249,7 +259,7 @@ export const getQuerySettings = formData => {
   ];
 };
 
-export const buildV1ChartDataPayload = ({
+export const buildV1ChartDataPayload = async ({
   formData,
   force,
   resultFormat,
@@ -284,7 +294,7 @@ export const buildV1ChartDataPayload = ({
 export const getLegacyEndpointType = ({ resultType, resultFormat }) =>
   resultFormat === 'csv' ? resultFormat : resultType;
 
-export const exportChart = ({
+export const exportChart = async ({
   formData,
   resultFormat = 'json',
   resultType = 'full',
@@ -303,16 +313,9 @@ export const exportChart = ({
     });
     payload = formData;
   } else {
-    // CRITICAL: Use getChartDataUri() to ensure /insights prefix is included
-    // This fixes exports from embedded dashboards that were missing the prefix
-    // Ensure the path starts with / to make it an absolute path from domain root
-    const chartDataUri = getChartDataUri({ path: '/api/v1/chart/data' });
-    url = chartDataUri.toString();
-    // Ensure URL starts with / to make it absolute from domain root (not relative to current path)
-    if (!url.startsWith('/')) {
-      url = '/' + url;
-    }
-    payload = buildV1ChartDataPayload({
+    url = ensureAppRoot('/api/v1/chart/data');
+    payload = await buildV1ChartDataPayload({
+
       formData,
       force,
       resultFormat,

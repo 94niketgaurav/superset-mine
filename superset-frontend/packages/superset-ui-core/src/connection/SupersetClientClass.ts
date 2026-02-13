@@ -31,11 +31,11 @@ import {
   RequestConfig,
   ParseMethod,
 } from './types';
-import { DEFAULT_FETCH_RETRY_OPTIONS, DEFAULT_BASE_URL } from './constants';
+import { DEFAULT_FETCH_RETRY_OPTIONS, DEFAULT_APP_ROOT } from './constants';
 
-const defaultUnauthorizedHandler = () => {
-  if (!window.location.pathname.startsWith('/login')) {
-    window.location.href = `/login?next=${window.location.href}`;
+const defaultUnauthorizedHandlerForPrefix = (appRoot: string) => () => {
+  if (!window.location.pathname.startsWith(`${appRoot}/login`)) {
+    window.location.href = `${appRoot}/login?next=${window.location.href}`;
   }
 };
 
@@ -52,7 +52,7 @@ export default class SupersetClientClass {
 
   fetchRetryOptions?: FetchRetryOptions;
 
-  baseUrl: string;
+  appRoot?: string;
 
   protocol: Protocol;
 
@@ -69,9 +69,9 @@ export default class SupersetClientClass {
   basePath: string; // Store the path prefix like /insights
 
   constructor({
-    baseUrl = DEFAULT_BASE_URL,
     host,
     protocol,
+    appRoot = DEFAULT_APP_ROOT,
     headers = {},
     fetchRetryOptions = {},
     mode = 'same-origin',
@@ -80,62 +80,12 @@ export default class SupersetClientClass {
     csrfToken = undefined,
     guestToken = undefined,
     guestTokenHeaderName = 'X-GuestToken',
-    unauthorizedHandler = defaultUnauthorizedHandler,
+    unauthorizedHandler = undefined,
   }: ClientConfig = {}) {
-    // CRITICAL FIX: Extract basePath BEFORE parsing URL
-    // If baseUrl is just a path like '/insights', save it as basePath
-    let extractedBasePath = '';
-    if (baseUrl && baseUrl.startsWith('/') && !baseUrl.startsWith('//')) {
-      // baseUrl is a relative path like '/insights'
-      extractedBasePath = baseUrl;
-      // For relative paths, we need to construct the URL differently
-      // Use current window location as base, but preserve the path
-      // CRITICAL: Always use window.location.hostname to preserve current subdomain
-      const currentUrl = new URL(window.location.href);
-      // Construct URL using current origin to preserve subdomain
-      const url = new URL(extractedBasePath, currentUrl.origin);
-      this.baseUrl = url.href.replace(/\/+$/, ''); // always strip trailing slash
-      // CRITICAL: Use window.location.hostname directly, not url.host
-      // This ensures we preserve the current subdomain (e.g., testinsights.okjeeves.tech)
-      this.host = window.location.hostname;
-      this.protocol = url.protocol as Protocol;
-      this.basePath = extractedBasePath; // Use the extracted path directly
-    } else {
-      // baseUrl is a full URL or host/protocol are provided
-      let url: URL;
-      if (host || protocol) {
-        url = new URL(`${protocol || 'https:'}//${host || 'localhost'}`);
-        this.baseUrl = url.href.replace(/\/+$/, ''); // always strip trailing slash
-        // When host/protocol are provided, use them directly
-        this.host = url.hostname;
-        this.protocol = url.protocol as Protocol;
-        this.basePath = extractedBasePath || (url.pathname !== '/' ? url.pathname : '');
-      } else if (baseUrl && (baseUrl.startsWith('http://') || baseUrl.startsWith('https://'))) {
-        // baseUrl is already a full URL - use it directly
-        // CRITICAL: Extract pathname for basePath, but use window.location.hostname for host
-        // This ensures we preserve the current subdomain (e.g., testinsights.okjeeves.tech)
-        // even if baseUrl has a different domain
-        url = new URL(baseUrl);
-        this.baseUrl = url.href.replace(/\/+$/, ''); // always strip trailing slash
-        // CRITICAL: Use window.location.hostname to preserve current subdomain
-        // This is intentional - we want API calls to use the current page's domain
-        this.host = window.location.hostname;
-        this.protocol = url.protocol as Protocol;
-        // Extract basePath from the full URL's pathname
-        this.basePath = url.pathname !== '/' ? url.pathname : '';
-      } else {
-        // baseUrl is a relative path - use window.location.href as base
-        url = new URL(baseUrl, window.location.href);
-        this.baseUrl = url.href.replace(/\/+$/, ''); // always strip trailing slash
-        // CRITICAL: Use window.location.hostname to preserve current subdomain
-        this.host = window.location.hostname;
-        this.protocol = url.protocol as Protocol;
-        // Use the extracted basePath, or try to get it from the parsed URL
-        this.basePath = extractedBasePath || (url.pathname !== '/' ? url.pathname : '');
-      }
-    }
-
-    // Removed debug log - only log errors
+    const url = new URL(`${protocol || 'https:'}//${host || 'localhost'}`);
+    this.appRoot = appRoot;
+    this.host = url.host;
+    this.protocol = url.protocol as Protocol;
 
     this.headers = { Accept: 'application/json', ...headers }; // defaulting accept to json
     this.mode = mode;
@@ -155,7 +105,10 @@ export default class SupersetClientClass {
     if (guestToken) {
       this.headers[guestTokenHeaderName] = guestToken;
     }
-    this.handleUnauthorized = unauthorizedHandler;
+    this.handleUnauthorized =
+      unauthorizedHandler !== undefined
+        ? unauthorizedHandler
+        : defaultUnauthorizedHandlerForPrefix(this.appRoot);
   }
 
   async init(force = false): CsrfPromise {
@@ -165,11 +118,15 @@ export default class SupersetClientClass {
     return this.getCSRFToken();
   }
 
-  async postForm(url: string, payload: Record<string, any>, target = '_blank') {
-    if (url) {
+  async postForm(
+    endpoint: string,
+    payload: Record<string, any>,
+    target = '_blank',
+  ) {
+    if (endpoint) {
       await this.ensureAuth();
       const hiddenForm = document.createElement('form');
-      hiddenForm.action = url;
+      hiddenForm.action = this.getUrl({ endpoint });
       hiddenForm.method = 'POST';
       hiddenForm.target = target;
       const payloadWithToken: Record<string, any> = {
@@ -438,7 +395,7 @@ export default class SupersetClientClass {
       method: 'GET',
       mode: this.mode,
       timeout: this.timeout,
-      url: this.getUrl({ endpoint: 'api/v1/security/csrf_token/' }),
+      url: this.getUrl({ endpoint: '/api/v1/security/csrf_token/' }),
       parseMethod: 'json',
     }).then(({ json }) => {
       if (typeof json === 'object') {
@@ -628,80 +585,9 @@ export default class SupersetClientClass {
     const host = inputHost ?? window.location.hostname;
     const cleanHost = host.slice(-1) === '/' ? host.slice(0, -1) : host; // no backslash
 
-    // Removed debug log - only log errors
+    return `${this.protocol}//${cleanHost}${this.appRoot}/${
+      endpoint[0] === '/' ? endpoint.slice(1) : endpoint
+    }`;
 
-    // Prepend basePath (e.g., /insights) to the endpoint
-    // CRITICAL: Check if endpoint already starts with basePath to avoid double prefix
-    const cleanEndpoint = endpoint[0] === '/' ? endpoint.slice(1) : endpoint;
-    let pathWithPrefix: string;
-    if (this.basePath) {
-      // Check if endpoint already starts with basePath (e.g., '/insights/api/v1/...')
-      if (endpoint.startsWith(this.basePath)) {
-        // Endpoint already has basePath, use as-is (but ensure it starts with /)
-        pathWithPrefix = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
-      } else {
-        // Endpoint doesn't have basePath, prepend it
-        pathWithPrefix = `${this.basePath}/${cleanEndpoint}`;
-      }
-    } else {
-      pathWithPrefix = `/${cleanEndpoint}`;
-    }
-
-    // Remove any double slashes from the path, but ensure it starts with /
-    let cleanPath = pathWithPrefix.replace(/\/+/g, '/');
-    
-    // CRITICAL: Final check - if cleanPath still contains malformed patterns, fix it
-    // This can happen if the endpoint was fixed but pathWithPrefix construction reintroduced the issue
-    if (cleanPath.includes('/https//') || cleanPath.includes('/http//') || 
-        cleanPath.includes('/https://') || cleanPath.includes('/http://')) {
-      console.error('⚠️ [SupersetClient.getUrl] Detected malformed cleanPath after construction:', cleanPath);
-      console.error('    Original endpoint:', endpoint);
-      console.error('    pathWithPrefix:', pathWithPrefix);
-      // Find the LAST occurrence of /insights/api/ (the actual API path)
-      const apiPathPattern = '/insights/api/';
-      const lastApiIndex = cleanPath.lastIndexOf(apiPathPattern);
-      if (lastApiIndex >= 0) {
-        const originalCleanPath = cleanPath;
-        cleanPath = cleanPath.substring(lastApiIndex);
-        console.error(`    ✅ Fixed cleanPath: ${originalCleanPath} → ${cleanPath}`);
-      } else {
-        // Fallback: try to find the last /insights/
-        const insightsIndices: number[] = [];
-        let searchIndex = 0;
-        while ((searchIndex = cleanPath.indexOf('/insights/', searchIndex)) >= 0) {
-          insightsIndices.push(searchIndex);
-          searchIndex += 1;
-        }
-        if (insightsIndices.length > 0) {
-          const lastInsightsIndex = insightsIndices[insightsIndices.length - 1];
-          const originalCleanPath = cleanPath;
-          cleanPath = cleanPath.substring(lastInsightsIndex);
-          console.error(`    ✅ Fixed cleanPath (fallback /insights/): ${originalCleanPath} → ${cleanPath}`);
-        } else {
-          // Last resort: try /api/
-          const fallbackIndex = cleanPath.lastIndexOf('/api/');
-          if (fallbackIndex >= 0) {
-            const originalCleanPath = cleanPath;
-            cleanPath = cleanPath.substring(fallbackIndex);
-            console.error(`    ✅ Fixed cleanPath (last resort /api/): ${originalCleanPath} → ${cleanPath}`);
-          } else {
-            console.error('    ❌ Could not fix malformed cleanPath');
-          }
-        }
-      }
-    }
-
-    // Construct final URL - cleanPath already starts with /, so don't add another /
-    // CRITICAL: window.location.protocol already includes colon (e.g., "https:"), use it directly
-    const protocol = window.location.protocol;
-    const finalUrl = `${protocol}//${cleanHost}${cleanPath}`;
-    
-    // Final validation: if finalUrl still contains malformed patterns, log error
-    if (finalUrl.includes('/https//') || finalUrl.includes('/http//')) {
-      console.error('❌ [SupersetClient.getUrl] CRITICAL: finalUrl still contains malformed pattern:', finalUrl);
-      console.error('    This should not happen - URL construction failed');
-    }
-    
-    return finalUrl;
   }
 }
