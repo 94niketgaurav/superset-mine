@@ -11,7 +11,6 @@ os.environ['SUPERSET_CONFIG'] = 'custom_superset_config'
 
 # Explicitly pass the superset config module (following test_app.py pattern)
 superset_config_module = os.environ.get('SUPERSET_CONFIG', 'custom_superset_config')
-from werkzeug.middleware.dispatcher import DispatcherMiddleware
 from werkzeug.wrappers import Response
 from werkzeug.middleware.proxy_fix import ProxyFix
 try:
@@ -112,24 +111,10 @@ def create_simple_app(flask_app):
                         logger.error(f'    HTTP_REFERER: {environ.get("HTTP_REFERER", "N/A")}')
                         logger.error(f'    HTTP_HOST: {environ.get("HTTP_HOST", "N/A")}')
         
-        # CRITICAL: Don't redirect paths that already start with /insights
-        # These should be handled by DispatcherMiddleware, not simple_app
-        # But if they somehow reach simple_app, we need to strip /insights prefix before calling Flask
+        # If an /insights path somehow reaches simple_app (shouldn't normally happen
+        # since prefix_router routes them directly), pass through to Flask as-is.
+        # Flask with APPLICATION_ROOT='/insights' expects /insights in PATH_INFO.
         if path.startswith('/insights'):
-            # This shouldn't happen - DispatcherMiddleware should route /insights/* to Flask app
-            # But if it does, we need to strip /insights prefix and set SCRIPT_NAME correctly
-            logger.warning(f'⚠️  [simple_app] Received /insights path (should be handled by DispatcherMiddleware): {method} {path}')
-            logger.warning(f'    Query string: {environ.get("QUERY_STRING", "")}')
-            logger.warning(f'    HTTP_HOST: {environ.get("HTTP_HOST", "N/A")}')
-            logger.warning(f'    X-Forwarded-Host: {environ.get("HTTP_X_FORWARDED_HOST", "N/A")}')
-            
-            # CRITICAL: Strip /insights prefix and set SCRIPT_NAME (like DispatcherMiddleware does)
-            new_path = path[9:]  # Remove '/insights' prefix (9 chars)
-            if not new_path.startswith('/'):
-                new_path = '/' + new_path
-            environ['SCRIPT_NAME'] = '/insights'
-            environ['PATH_INFO'] = new_path
-            logger.warning(f'    Fixed PATH_INFO: {path} → {new_path}, SCRIPT_NAME=/insights')
             return flask_app(environ, start_response)
         
         # List of paths that should be redirected to /insights
@@ -196,16 +181,9 @@ def create_simple_app(flask_app):
 # Create Superset application with explicit config module (following test_app.py pattern)
 app = create_app(superset_config_module=superset_config_module)
 
-# Apply FLASK_APP_MUTATOR if it exists in the config
-try:
-    config_module = __import__(superset_config_module)
-    if hasattr(config_module, 'FLASK_APP_MUTATOR'):
-        logger.info(f"🔧 Applying FLASK_APP_MUTATOR from {superset_config_module}")
-        app = config_module.FLASK_APP_MUTATOR(app)
-    else:
-        logger.warning(f"⚠️  FLASK_APP_MUTATOR not found in {superset_config_module}")
-except ImportError as e:
-    logger.error(f"❌ Could not import {superset_config_module}: {e}")
+# NOTE: FLASK_APP_MUTATOR is already called by create_app() internally
+# (see superset/initialization/__init__.py). Do NOT call it again here
+# as double-application causes issues with middleware wrapping.
 
 if app.config.get("ENABLE_PROXY_FIX", True):
     proxy_fix_config = app.config.get("PROXY_FIX_CONFIG", {})
@@ -294,9 +272,9 @@ class InsightsRedirectMiddleware:
                 new_headers.append((header_name, header_value))
             return start_response(status, new_headers, exc_info)
         
-        # CRITICAL: Ensure SCRIPT_NAME is set for Flask route matching
-        if not environ.get('SCRIPT_NAME'):
-            environ['SCRIPT_NAME'] = '/insights'
+        # NOTE: We do NOT set SCRIPT_NAME here. Flask uses APPLICATION_ROOT='/insights'
+        # from its config for URL generation. Setting SCRIPT_NAME is not needed and
+        # would conflict with APPLICATION_ROOT (causing double-prefix in some cases).
         
         if not environ.get('HTTP_HOST'):
             environ['HTTP_HOST'] = environ.get('HTTP_X_FORWARDED_HOST', 'localhost:8088')
@@ -312,115 +290,73 @@ app = InsightsRedirectMiddleware(app)
 # Create simple_app that redirects requests to /insights
 simple_app = create_simple_app(app)
 
-# CRITICAL: Create a wrapper that handles OPTIONS requests BEFORE DispatcherMiddleware
-# This ensures OPTIONS requests go directly to Flask app for CORS handling
-def cors_aware_dispatcher(default_app, mounts):
-    """DispatcherMiddleware wrapper that handles OPTIONS requests directly"""
-    dispatcher = DispatcherMiddleware(default_app, mounts)
+# Route /insights/* to Flask app chain, everything else to simple_app.
+# IMPORTANT: We do NOT use DispatcherMiddleware here because it strips /insights
+# from PATH_INFO and moves it to SCRIPT_NAME. But Flask is configured with
+# APPLICATION_ROOT='/insights', which means Flask expects /insights to remain
+# in PATH_INFO. Using DispatcherMiddleware would cause all routes to 404.
+def prefix_router(environ, start_response):
+    path = environ.get('PATH_INFO', '')
+    method = environ.get('REQUEST_METHOD', 'GET')
     
-    def wrapped_app(environ, start_response):
-        method = environ.get('REQUEST_METHOD', 'GET')
-        path = environ.get('PATH_INFO', '')
-        origin = environ.get('HTTP_ORIGIN', '')
+    # Fix malformed URLs where full URLs are embedded in the path
+    # Example: /insights/chart/list/https//testinsights.314ecorp.tech/insights/api/v1/me/
+    if '/https://' in path or '/http://' in path or '/https//' in path or '/http//' in path:
+        import re
+        original_path = path
+        logger.error(f'⚠️  [prefix_router] DETECTED malformed URL: {method} {path}')
+        logger.error(f'    HTTP_REFERER: {environ.get("HTTP_REFERER", "N/A")}')
+        logger.error(f'    HTTP_HOST: {environ.get("HTTP_HOST", "N/A")}')
         
-        # CRITICAL: Fix malformed URLs where full URLs are embedded in the path
-        # Example: /insights/chart/list/https//testinsights.314ecorp.tech/insights/api/v1/me/
-        # Should be: /insights/api/v1/me/
-        if '/https://' in path or '/http://' in path or '/https//' in path or '/http//' in path:
-            import re
-            original_path = path
-            
-            # LOG: Always log malformed URLs to trace the root cause
-            logger.error(f'⚠️  [cors_aware_dispatcher] DETECTED malformed URL: {method} {path}')
-            logger.error(f'    HTTP_REFERER: {environ.get("HTTP_REFERER", "N/A")}')
-            logger.error(f'    HTTP_HOST: {environ.get("HTTP_HOST", "N/A")}')
-            logger.error(f'    SCRIPT_NAME: {environ.get("SCRIPT_NAME", "N/A")}')
-            
-            # Try to extract the actual API path from the malformed URL
-            # Look for patterns like /https://domain/path or /https//domain/path
-            # Extract the path portion after the domain
-            patterns = [
-                r'/https://[^/]+(/insights/[^?]*?)(?:\?|$)',
-                r'/http://[^/]+(/insights/[^?]*?)(?:\?|$)',
-                r'/https//[^/]+(/insights/[^?]*?)(?:\?|$)',
-                r'/http//[^/]+(/insights/[^?]*?)(?:\?|$)',
-            ]
-            
-            fixed_path = None
-            for pattern in patterns:
-                match = re.search(pattern, path)
-                if match:
-                    fixed_path = match.group(1)
-                    logger.warning(f'    ✅ Fixed using pattern: {original_path} → {fixed_path}')
-                    break
-            
-            # If we found a fixed path, use it
-            if fixed_path:
+        patterns = [
+            r'/https://[^/]+(/insights/[^?]*?)(?:\?|$)',
+            r'/http://[^/]+(/insights/[^?]*?)(?:\?|$)',
+            r'/https//[^/]+(/insights/[^?]*?)(?:\?|$)',
+            r'/http//[^/]+(/insights/[^?]*?)(?:\?|$)',
+        ]
+        
+        fixed_path = None
+        for pattern in patterns:
+            match = re.search(pattern, path)
+            if match:
+                fixed_path = match.group(1)
+                logger.warning(f'    ✅ Fixed: {original_path} → {fixed_path}')
+                break
+        
+        if fixed_path:
+            path = fixed_path
+            environ['PATH_INFO'] = path
+        else:
+            api_index = path.find('/insights/api/')
+            if api_index >= 0:
+                fixed_path = path[api_index:]
+                if '?' in fixed_path:
+                    fixed_path = fixed_path.split('?')[0]
                 path = fixed_path
                 environ['PATH_INFO'] = path
+                logger.warning(f'    ✅ Fixed by finding /insights/api/: {original_path} → {path}')
             else:
-                # If pattern matching failed, try to find /insights/api/ in the path and extract from there
-                api_index = path.find('/insights/api/')
-                if api_index >= 0:
-                    fixed_path = path[api_index:]
-                    # Query string is preserved in QUERY_STRING env var, so we can strip it from PATH_INFO
+                fallback_index = path.find('/api/')
+                if fallback_index >= 0:
+                    fixed_path = path[fallback_index:]
                     if '?' in fixed_path:
                         fixed_path = fixed_path.split('?')[0]
                     path = fixed_path
                     environ['PATH_INFO'] = path
-                    logger.warning(f'    ✅ Fixed by finding /insights/api/: {original_path} → {path}')
+                    logger.warning(f'    ✅ Fixed by finding /api/ (fallback): {original_path} → {path}')
                 else:
-                    # Last resort: try to find /api/ as fallback
-                    fallback_index = path.find('/api/')
-                    if fallback_index >= 0:
-                        fixed_path = path[fallback_index:]
-                        if '?' in fixed_path:
-                            fixed_path = fixed_path.split('?')[0]
-                        path = fixed_path
-                        environ['PATH_INFO'] = path
-                        logger.warning(f'    ✅ Fixed by finding /api/ (fallback): {original_path} → {path}')
-                    else:
-                        # Failed to fix - log error with full context
-                        logger.error(f'❌ [cors_aware_dispatcher] ERROR: Could not fix malformed URL: {original_path}')
-                        logger.error(f'    REQUEST_METHOD: {method}')
-                        logger.error(f'    HTTP_REFERER: {environ.get("HTTP_REFERER", "N/A")}')
-                        logger.error(f'    HTTP_HOST: {environ.get("HTTP_HOST", "N/A")}')
-                        logger.error(f'    PATH_INFO: {environ.get("PATH_INFO", "N/A")}')
-                        logger.error(f'    REQUEST_URI: {environ.get("REQUEST_URI", "N/A")}')
-        
-        # CRITICAL: OPTIONS requests (CORS preflight) must go directly to Flask app
-        # Browsers don't allow redirects on preflight requests
-        if method == 'OPTIONS':
-            logger.debug(f'🔵 CORS Preflight: {method} {path} from origin: {origin}')
-            # If path starts with /insights, route to Flask app directly (bypass DispatcherMiddleware)
-            if path.startswith('/insights'):
-                # Strip /insights prefix and route to Flask app
-                # DispatcherMiddleware would do this, but we do it manually to avoid any redirects
-                new_path = path[9:]  # Remove '/insights' prefix (9 chars)
-                if not new_path.startswith('/'):
-                    new_path = '/' + new_path
-                environ['SCRIPT_NAME'] = '/insights'
-                environ['PATH_INFO'] = new_path
-                logger.debug(f'🔵 Routing OPTIONS to Flask app: {path} → PATH_INFO={new_path}, SCRIPT_NAME=/insights')
-                try:
-                    return mounts['/insights'](environ, start_response)
-                except Exception as e:
-                    logger.error(f'❌ Error routing OPTIONS to Flask app: {e}')
-                    raise
-            # Otherwise, let DispatcherMiddleware handle it (it will route /insights/* correctly)
-            logger.debug(f'🔵 Letting DispatcherMiddleware handle OPTIONS: {path}')
-            return dispatcher(environ, start_response)
-        
-        # For non-OPTIONS requests, use normal dispatcher
-        return dispatcher(environ, start_response)
+                    logger.error(f'❌ [prefix_router] Could not fix malformed URL: {original_path}')
     
-    return wrapped_app
+    # Route /insights/* directly to Flask app chain
+    # Flask with APPLICATION_ROOT='/insights' handles the /insights prefix internally
+    # PATH_INFO is passed through unchanged (e.g. /insights/login/ stays as-is)
+    if path.startswith('/insights'):
+        return app(environ, start_response)
+    
+    # Everything else goes to simple_app (redirects to /insights/ or info page)
+    return simple_app(environ, start_response)
 
-# Wrap with URL prefix middleware  
-# This routes /insights/* requests to the Flask app, and other requests to simple_app
-# DispatcherMiddleware automatically sets SCRIPT_NAME='/insights' and strips /insights from PATH_INFO
-# For example: /insights/superset/welcome/ → PATH_INFO='/superset/welcome/', SCRIPT_NAME='/insights'
-application = cors_aware_dispatcher(simple_app, {'/insights': app})
+application = prefix_router
 
 if static_folder_path:
     # CRITICAL: Handle static files BEFORE DispatcherMiddleware routes them
@@ -524,13 +460,11 @@ if static_folder_path:
             environ['PATH_INFO'] = path
         
         # Handle /insights/static/... requests directly
+        # This includes appbuilder CSS/JS/fonts (via symlink in superset/static/appbuilder/)
         if path.startswith('/insights/static/'):
             # Strip /insights prefix for SharedDataMiddleware
-            # CRITICAL: Preserve SCRIPT_NAME so SharedDataMiddleware can resolve paths correctly
-            original_script_name = environ.get('SCRIPT_NAME', '')
             new_path = path.replace('/insights/static/', '/static/', 1)
             environ['PATH_INFO'] = new_path
-            # Don't modify SCRIPT_NAME - SharedDataMiddleware handles it
             try:
                 return static_middleware(environ, cached_start_response)
             except Exception as e:

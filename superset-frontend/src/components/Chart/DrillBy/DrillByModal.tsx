@@ -450,7 +450,7 @@ export default function DrillByModal({
         .then(({ response, json }) =>
           handleChartDataResponse(response, json, useLegacyApi),
         )
-        .then(queriesResponse => {
+        .then((queriesResponse: QueryData[] | undefined) => {
           setChartDataResult(queriesResponse);
         })
         .catch(() => {

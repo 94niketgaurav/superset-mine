@@ -501,10 +501,10 @@ export default class SupersetClientClass {
       }
       
       // If url is a relative path, construct full URL from it
-      // Use window.location.hostname to preserve current subdomain
+      // Use window.location.host (not hostname) to preserve port number
       // CRITICAL: window.location.protocol already includes colon (e.g., "https:"), use it directly
       const protocol = window.location.protocol;
-      const host = inputHost ?? window.location.hostname;
+      const host = inputHost ?? window.location.host;
       const cleanHost = host.slice(-1) === '/' ? host.slice(0, -1) : host;
       const cleanPath = url.startsWith('/') ? url : `/${url}`;
       return `${protocol}//${cleanHost}${cleanPath}`;
@@ -579,10 +579,10 @@ export default class SupersetClientClass {
       }
     }
 
-    // CRITICAL: Use window.location.hostname to preserve current subdomain
-    // Don't use this.host which might be from initialization with a different subdomain
-    // This ensures API calls use the same subdomain as the current page
-    const host = inputHost ?? window.location.hostname;
+    // CRITICAL: Use window.location.host (not hostname) to preserve port number
+    // hostname = "localhost" (no port), host = "localhost:8088" (with port)
+    // Without the port, URLs would go to port 80 instead of the actual server port
+    const host = inputHost ?? window.location.host;
     const cleanHost = host.slice(-1) === '/' ? host.slice(0, -1) : host; // no backslash
 
     return `${this.protocol}//${cleanHost}${this.appRoot}/${
