@@ -632,8 +632,9 @@ export class ThemeController {
     const savedMode: ThemeMode | null = this.loadSavedMode();
     if (savedMode && this.isValidThemeMode(savedMode)) return savedMode;
 
-    // Default to system preference when both themes are available
-    return ThemeMode.SYSTEM;
+    // Default to light theme when no saved preference exists.
+    // Users can still switch to dark or system mode manually.
+    return ThemeMode.DEFAULT;
   }
 
   /**
