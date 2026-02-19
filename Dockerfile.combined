@@ -58,11 +58,14 @@ ENV NODE_OPTIONS=${NODE_OPTIONS}
 # Enable Chrome/Chromium download for screenshots, PDF exports, alerts, and reports
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=false
 ENV PUPPETEER_SKIP_DOWNLOAD=false
+# Allow self-signed certificates for npm package downloads during build
+ENV NODE_TLS_REJECT_UNAUTHORIZED=0
 
 # Install dependencies with memory-efficient flags
-# Add retry logic for network failures
+# Add retry logic for network failures and self-signed TLS
 RUN echo "📦 Installing frontend dependencies..." && \
     # Configure npm for better network reliability
+    npm config set strict-ssl false && \
     npm config set fetch-retries 5 && \
     npm config set fetch-retry-mintimeout 20000 && \
     npm config set fetch-retry-maxtimeout 120000 && \
@@ -329,7 +332,8 @@ RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
     psycopg2-binary \
     flask-cors==4.0.0 \
     mysqlclient \
-    pymysql
+    pymysql \
+    "starrocks>=1.0.0,<1.1.0"
 
 # Copy application files
 COPY superset/ superset/
@@ -366,6 +370,7 @@ ARG INCLUDE_FIREFOX="false"
 # Default is 30s, increase to 300s (5 minutes) for slow networks
 ENV UV_HTTP_TIMEOUT=300
 RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    export NODE_TLS_REJECT_UNAUTHORIZED=0 && \
     if [ "$INCLUDE_CHROMIUM" = "true" ] || [ "$INCLUDE_FIREFOX" = "true" ]; then \
         echo "Installing Playwright (this may take a few minutes due to large download size ~44MB)..." && \
         for i in 1 2 3; do \

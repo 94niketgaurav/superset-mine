@@ -2161,6 +2161,7 @@ FEATURE_FLAGS = {
     # CRITICAL: Enable SPA mode in feature flags
     "SPA_MODE": True,
     "ENABLE_REACT_CRUD_VIEWS": True,
+    "FEATURE_AG_GRID_TABLE_ENABLED": True,
     
     # Core embedding features
     "EMBEDDED_SUPERSET": True,
@@ -2288,7 +2289,8 @@ CORS_ORIGINS = ALLOWED_ORIGINS + [
     r"https?://([a-zA-Z0-9-]+\.)*okjeeves\.app(:?\d+)?$",    # Match okjeeves.app and ALL subdomains (*.okjeeves.app)
     r"https?://([a-zA-Z0-9-]+\.)*314ecorp\.tech(:?\d+)?$",   # Match 314ecorp.tech and ALL subdomains (*.314ecorp.tech)
     r"https?://([a-zA-Z0-9-]+\.)*veritable\.work(:?\d+)?$",  # Match veritable.work and ALL subdomains (*.veritable.work)
-    r"http://localhost(:?\d+)?$",                             # Match localhost with optional port
+    r"https?://([a-zA-Z0-9-]+\.)*dexit\.tech(:?\d+)?$",      # Match dexit.tech and ALL subdomains (*.dexit.tech)
+    r"http://localhost(:?\d+)?$",                            # Match localhost with optional port
 ]
 
 CORS_OPTIONS = {
@@ -2807,7 +2809,7 @@ FAB_ADD_SECURITY_PERMISSION_VIEW = False
 FAB_ADD_SECURITY_PERMISSION_VIEWS_VIEW = False 
 FAB_ADD_SECURITY_VIEW_MENU_VIEW = False
 
-SUPERSET_WEBSERVER_DOMAINS = {"okjeeves.tech", "okjeeves.app", "veritable.work"}
+SUPERSET_WEBSERVER_DOMAINS = {"okjeeves.tech", "okjeeves.app", "veritable.work", "dexit.tech", "314ecorp.tech"}
 
 PREFERRED_URL_SCHEME = os.getenv("PREFERRED_URL_SCHEME", "http")
 SERVER_NAME = None  # CRITICAL: None = use request domain, prevents hardcoded domain in redirects

@@ -285,12 +285,15 @@ export const processStreamResults = (results: StreamResult[]): void => {
  * configured via 'jwtCookieName' in the config.
  */
 const readChannelId = (request: http.IncomingMessage): string => {
-  const cookies = parse(request.headers.cookie || '');
+  const cookieHeader = request.headers.cookie || '';
+  const cookies = parse(cookieHeader);
 
   const token = cookies[opts.jwtCookieName];
 
   // Debug logging
-  logger.debug(`WebSocket upgrade request - Cookie header: ${cookieHeader ? 'present' : 'missing'}`);
+  logger.debug(
+    `WebSocket upgrade request - Cookie header: ${cookieHeader ? 'present' : 'missing'}`,
+  );
   logger.debug(`WebSocket upgrade request - Cookie names: ${Object.keys(cookies).join(', ')}`);
   logger.debug(`WebSocket upgrade request - Looking for cookie: ${opts.jwtCookieName}`);
   logger.debug(`WebSocket upgrade request - Token found: ${token ? 'yes' : 'no'}`);

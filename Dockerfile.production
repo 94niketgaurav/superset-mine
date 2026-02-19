@@ -47,7 +47,12 @@ ENV NODE_OPTIONS="--max_old_space_size=16384"
 # Enable Chrome/Chromium download for screenshots, PDF exports, alerts, and reports
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=false
 ENV PUPPETEER_SKIP_DOWNLOAD=false
-RUN npm ci --legacy-peer-deps --no-audit
+# Allow self-signed certificates for packages hosted on non-standard registries
+# (e.g., xlsx from cdn.sheetjs.com uses a self-signed cert)
+ENV NODE_TLS_REJECT_UNAUTHORIZED=0
+RUN npm config set strict-ssl false && npm ci --legacy-peer-deps --no-audit
+# Re-enable strict TLS for subsequent steps
+ENV NODE_TLS_REJECT_UNAUTHORIZED=1
 
 # Copy frontend source
 COPY superset-frontend/ ./
@@ -136,7 +141,8 @@ RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
     psycopg2-binary \
     flask-cors==4.0.0 \
     mysqlclient \
-    pymysql
+    pymysql \
+    "starrocks>=1.0.0,<1.1.0"
 
 # Copy application files
 COPY superset/ superset/
@@ -149,9 +155,11 @@ RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
     uv pip install .
 
 # Install Playwright and optionally setup headless browsers
+# NODE_TLS_REJECT_UNAUTHORIZED=0 needed because cdn.playwright.dev uses a self-signed cert
 ARG INCLUDE_CHROMIUM="true"
 ARG INCLUDE_FIREFOX="false"
 RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
+    export NODE_TLS_REJECT_UNAUTHORIZED=0 && \
     if [ "$INCLUDE_CHROMIUM" = "true" ] || [ "$INCLUDE_FIREFOX" = "true" ]; then \
         uv pip install playwright && \
         playwright install-deps && \
