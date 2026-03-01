@@ -148,7 +148,7 @@
     "geolib": "^2.0.24",
     "geostyler": "^12.0.2",
     "geostyler-data": "^1.0.0",
-    "geostyler-openlayers-parser": "^4.3.0",
+    "geostyler-openlayers-parser": "^5.4.0",
     "geostyler-style": "^7.5.0",
     "geostyler-wfs-parser": "^2.0.3",
     "global-box": "^2.0.2",
