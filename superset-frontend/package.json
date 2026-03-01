@@ -82,7 +82,7 @@
   ],
   "dependencies": {
     "@ant-design/icons": "^5.2.6",
-    "@deck.gl/widgets": "^9.2.2",
+    "@deck.gl/widgets": "^9.2.10",
     "@emotion/cache": "^11.4.0",
     "@emotion/react": "^11.13.3",
     "@emotion/styled": "^11.3.0",
